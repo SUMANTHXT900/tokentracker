@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { motion, MotionConfig, useReducedMotion } from "motion/react";
 import {
   ArrowClockwise,
@@ -469,41 +469,56 @@ export default function TripView({
       : cost + burnRate; // manual / idle: pace for one more hour
 
   // Session models — per-model delta attribution over the session window.
-  const models = [...(detail.models ?? [])]
-    .filter((m): m is ModelRowDTO => !!m && typeof m === "object")
-    .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens));
-  const topModels = models.slice(0, 5);
-  const modelTotal = models.reduce((sum, m) => sum + safeNumber(m.tokens), 0);
-  const topModel =
-    detail.top_model?.trim() || models[0]?.model || null;
+  // Memoized: TripView re-renders every second while live, sorts must not.
+  const models = useMemo(
+    () =>
+      [...(detail?.models ?? [])]
+        .filter((m): m is ModelRowDTO => !!m && typeof m === "object")
+        .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens)),
+    [detail?.models],
+  );
+  const topModels = useMemo(() => models.slice(0, 5), [models]);
+  const modelTotal = useMemo(() => models.reduce((sum, m) => sum + safeNumber(m.tokens), 0), [models]);
+  const topModel = detail?.top_model?.trim() || models[0]?.model || null;
 
-  const clients: ClientRow[] = [...(detail.clients ?? [])]
-    .filter((c): c is ClientRow => !!c && typeof c === "object" && typeof c.client === "string")
-    .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens));
+  const clients: ClientRow[] = useMemo(
+    () =>
+      [...(detail?.clients ?? [])]
+        .filter((c): c is ClientRow => !!c && typeof c === "object" && typeof c.client === "string")
+        .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens)),
+    [detail?.clients],
+  );
 
   // Baseline at session start. Per-model baseline attribution is honest here:
   // these are the totals that existed before the session began.
-  const baselineByModel = detail.baseline?.by_model ?? [];
-  const baselineTotal = safeNumber(detail.baseline?.totals?.tokens);
-  const baselineCost = safeNumber(detail.baseline?.totals?.cost);
+  const baselineByModel = detail?.baseline?.by_model ?? [];
+  const baselineTotal = safeNumber(detail?.baseline?.totals?.tokens);
+  const baselineCost = safeNumber(detail?.baseline?.totals?.cost);
   const showBaseline = baselineTotal > 0 || baselineByModel.length > 0;
-  const baselineModels = [...baselineByModel]
-    .filter((m): m is ModelRowDTO => !!m && typeof m === "object")
-    .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens))
-    .slice(0, 3);
+  const baselineModels = useMemo(
+    () =>
+      [...baselineByModel]
+        .filter((m): m is ModelRowDTO => !!m && typeof m === "object")
+        .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens))
+        .slice(0, 3),
+    [baselineByModel],
+  );
   const baselineModelTotal =
     baselineTotal > 0
       ? baselineTotal
       : baselineModels.reduce((sum, m) => sum + safeNumber(m.tokens), 0);
 
   // Peak day: explicit backend field first, then the daily series as fallback.
-  let peakDay: DailyDTO | null = detail.peak_day ?? null;
-  if (!peakDay && detail.daily && detail.daily.length > 0) {
-    peakDay = detail.daily.reduce(
-      (best, day) => (safeNumber(day.tokens) > safeNumber(best.tokens) ? day : best),
-      detail.daily[0],
-    );
-  }
+  const peakDay: DailyDTO | null = useMemo(() => {
+    if (detail?.peak_day) return detail.peak_day;
+    if (detail?.daily && detail.daily.length > 0) {
+      return detail.daily.reduce(
+        (best, day) => (safeNumber(day.tokens) > safeNumber(best.tokens) ? day : best),
+        detail.daily[0],
+      );
+    }
+    return null;
+  }, [detail?.peak_day, detail?.daily]);
 
   const reasonLabel = stopReasonLabel(trip.stop_reason);
   const sessionStamp = trip.name?.trim() || (isLive ? "Focus session" : "Completed focus session");

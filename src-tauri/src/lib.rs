@@ -25,6 +25,8 @@ pub struct AppState {
     pub active_trip: Mutex<Option<TripConfig>>,
     pub trips: Mutex<Vec<TripConfig>>,
     pub last_scan_at: Mutex<Option<String>>,
+    /// Debounce `rescan_now`: rejects concurrent manual scans within 5s.
+    pub last_rescan: Mutex<Option<std::time::Instant>>,
     /// Resolved in `setup()`; None in unit-test contexts without an app dir.
     pub trips_file: Mutex<Option<PathBuf>>,
     /// Current pricing catalog. The 3-hour refresh swaps this for a catalog
@@ -259,6 +261,88 @@ fn config_to_dto(t: &TripConfig, active: bool) -> TripDTO {
     }
 }
 
+/// Validate YYYY-MM-DD, return normalized or Err. None passes through.
+fn validate_date_arg(v: Option<String>, name: &str) -> Result<Option<String>, String> {
+    match v {
+        None => Ok(None),
+        Some(s) => {
+            let t = s.trim().to_string();
+            if t.is_empty() {
+                return Ok(None);
+            }
+            if chrono::NaiveDate::parse_from_str(&t, "%Y-%m-%d").is_err() {
+                return Err(format!("invalid {name}: expected YYYY-MM-DD"));
+            }
+            Ok(Some(t))
+        }
+    }
+}
+
+/// Sanitize `clients`: trim, drop empties, dedupe/sort, cap length.
+fn sanitize_clients(v: Option<Vec<String>>) -> Option<Vec<String>> {
+    match v {
+        None => None,
+        Some(list) => {
+            let mut set = std::collections::BTreeSet::new();
+            for c in list {
+                let t = c.trim().to_ascii_lowercase();
+                if t.is_empty() || t.len() > 32 {
+                    continue;
+                }
+                if t.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                    set.insert(t);
+                }
+            }
+            let out: Vec<String> = set.into_iter().take(16).collect();
+            if out.is_empty() {
+                None
+            } else {
+                Some(out)
+            }
+        }
+    }
+}
+
+/// `home` override is legacy/dev-only. Only allow paths inside the real home
+/// dir; reject `..`, absolute escapes, and symlinks outside the allowlist.
+/// `None` (default scan) is always allowed.
+fn sanitize_home(home: Option<String>) -> Result<Option<String>, String> {
+    let Some(h) = home else { return Ok(None) };
+    let t = h.trim();
+    if t.is_empty() {
+        return Ok(None);
+    }
+    let requested = PathBuf::from(t);
+    // Reject `..` components outright (no canonicalization games).
+    if requested.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return Err("invalid home: parent-dir escapes are not allowed".to_string());
+    }
+    let base = dirs::home_dir().ok_or_else(|| "home dir unavailable".to_string())?;
+    let canon_base = base.canonicalize().unwrap_or(base.clone());
+    // Only absolute paths inside home, or bare relative subpaths of home.
+    let candidate = if requested.is_absolute() {
+        requested
+    } else {
+        base.join(requested)
+    };
+    let canon_candidate = candidate.canonicalize().unwrap_or(candidate);
+    if !canon_candidate.starts_with(&canon_base) {
+        return Err("invalid home: must be inside the user home directory".to_string());
+    }
+    Ok(Some(canon_candidate.to_string_lossy().to_string()))
+}
+
+fn validate_trip_name(name: &str) -> Result<String, String> {
+    let t = name.trim();
+    if t.is_empty() {
+        return Err("trip name is required".to_string());
+    }
+    if t.len() > 80 {
+        return Err("trip name must be ≤80 chars".to_string());
+    }
+    Ok(t.to_string())
+}
+
 /// Error returned whenever a second focus session is attempted.
 const ACTIVE_TRIP_ERR: &str = "A focus session is already running. Stop it first.";
 
@@ -475,6 +559,15 @@ async fn cmd_scan(
     since: Option<String>,
     until: Option<String>,
 ) -> Result<UsageSnapshotDTO, String> {
+    let home = sanitize_home(home)?;
+    let since = validate_date_arg(since, "since")?;
+    let until = validate_date_arg(until, "until")?;
+    if let (Some(s), Some(u)) = (since.as_deref(), until.as_deref()) {
+        if s > u {
+            return Err("since must be <= until".to_string());
+        }
+    }
+    let clients = sanitize_clients(clients);
     let pricing = state.ensure_pricing().await;
     parse_to_snapshot_async(home, clients, since, until, pricing).await
 }
@@ -487,8 +580,24 @@ async fn get_usage_snapshot(
     since: Option<String>,
     until: Option<String>,
 ) -> Result<UsageSnapshotDTO, String> {
+    let since = validate_date_arg(since, "since")?;
+    let until = validate_date_arg(until, "until")?;
+    if let (Some(s), Some(u)) = (since.as_deref(), until.as_deref()) {
+        if s > u {
+            return Err("since must be <= until".to_string());
+        }
+    }
+    let clients = sanitize_clients(clients);
     let pricing = state.ensure_pricing().await;
     let mut snap = parse_to_snapshot_async(None, clients, since, until, pricing).await?;
+    // Cap IPC payload: sessions/projects unbounded blow up the webview.
+    // Keep top 500 sessions + all projects (projects are small); rows cleared.
+    if snap.sessions.len() > 500 {
+        snap.sessions.truncate(500);
+    }
+    if snap.projects.len() > 500 {
+        snap.projects.truncate(500);
+    }
     // Frontend uses daily/models/sessions/projects rollups; omit the 30k+ raw rows over IPC.
     snap.rows.clear();
     if let Ok(mut l) = state.last_scan_at.lock() {
@@ -499,6 +608,17 @@ async fn get_usage_snapshot(
 
 #[tauri::command]
 async fn rescan_now(state: State<'_, AppState>) -> Result<RescanResultDTO, String> {
+    // Server-side 5s debounce: concurrent manual scans coalesce.
+    {
+        let mut slot = state.last_rescan.lock().map_err(|e| format!("trip state poisoned: {e}"))?;
+        let now = std::time::Instant::now();
+        if let Some(prev) = *slot {
+            if now.duration_since(prev).as_secs() < 5 {
+                return Err("rescan debounced: try again in a few seconds".to_string());
+            }
+        }
+        *slot = Some(now);
+    }
     let t0 = std::time::Instant::now();
     let pricing = state.ensure_pricing().await;
     let snap = parse_to_snapshot_async(None, None, None, None, pricing).await?;
@@ -507,7 +627,8 @@ async fn rescan_now(state: State<'_, AppState>) -> Result<RescanResultDTO, Strin
     }
     Ok(RescanResultDTO {
         scanned_files: snap.rows.len() as i32,
-        new_records: snap.rows.len() as i32,
+        // Honest: we don't track deltas without an incremental cache; report rows scanned.
+        new_records: 0,
         took_ms: t0.elapsed().as_millis() as i64,
     })
 }
@@ -660,6 +781,27 @@ fn start_trip(
     scope: TripScopeDTO,
     stop: StopModeDTO,
 ) -> Result<TripDTO, String> {
+    let name = validate_trip_name(&name)?;
+    // Sanitize scope clients + clamp stop durations.
+    let scope = match scope {
+        TripScopeDTO::All => TripScopeDTO::All,
+        TripScopeDTO::Clients { clients } => {
+            let clean = sanitize_clients(Some(clients)).unwrap_or_default();
+            if clean.is_empty() {
+                return Err("at least one valid client is required".to_string());
+            }
+            TripScopeDTO::Clients { clients: clean }
+        }
+    };
+    let stop = match stop {
+        StopModeDTO::After { hours } if !(0.5..=168.0).contains(&hours) => {
+            return Err("after hours must be 0.5–168".to_string());
+        }
+        StopModeDTO::Idle { minutes } if !(5.0..=480.0).contains(&minutes) => {
+            return Err("idle minutes must be 5–480".to_string());
+        }
+        s => s,
+    };
     // Read the active slot first (separate scope). `begin_trip` then performs
     // the running-trip check + push under the trips lock, so concurrent starts
     // serialize on that list: the second one sees the first trip and errors.
@@ -750,6 +892,10 @@ fn delete_trip(state: State<'_, AppState>, trip_id: String) -> Result<DeletedTri
 
 #[tauri::command]
 async fn get_trip(state: State<'_, AppState>, trip_id: String) -> Result<TripDetailDTO, String> {
+    let tid = trip_id.trim().to_string();
+    if tid.is_empty() || tid.len() > 64 {
+        return Err("invalid trip_id".to_string());
+    }
     let trip = {
         let trips = state
             .trips
@@ -757,16 +903,16 @@ async fn get_trip(state: State<'_, AppState>, trip_id: String) -> Result<TripDet
             .map_err(|e| format!("trip state poisoned: {e}"))?;
         trips
             .iter()
-            .find(|t| t.id == trip_id)
+            .find(|t| t.id == tid)
             .cloned()
-            .ok_or_else(|| format!("trip not found: {trip_id}"))?
+            .ok_or_else(|| format!("trip not found: {tid}"))?
     };
     let is_active = {
         let active = state
             .active_trip
             .lock()
             .map_err(|e| format!("trip state poisoned: {e}"))?;
-        active.as_ref().map(|a| a.id.as_str()) == Some(trip_id.as_str())
+        active.as_ref().map(|a| a.id.as_str()) == Some(tid.as_str())
     };
     // Live delta: scan now and filter to trip window.
     let pricing = state.ensure_pricing().await;
@@ -799,6 +945,14 @@ fn start_pricing_refresh(app: tauri::AppHandle) {
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(pricing_refresh_interval()).await;
+            // Jitter ±5min to avoid thundering when many clients restart together.
+            let jitter = (std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() % 600)
+                .unwrap_or(0) as i64
+                - 300)
+            .max(0) as u64;
+            tokio::time::sleep(std::time::Duration::from_secs(jitter)).await;
             if let Err(err) = refresh_pricing(&app).await {
                 eprintln!("tokentracker: pricing refresh failed: {err}");
                 tokio::time::sleep(std::time::Duration::from_secs(30 * 60)).await;
@@ -848,6 +1002,7 @@ pub fn run() {
             active_trip: Mutex::new(None),
             trips: Mutex::new(Vec::new()),
             last_scan_at: Mutex::new(None),
+            last_rescan: Mutex::new(None),
             trips_file: Mutex::new(None),
             pricing: Mutex::new(None),
         })

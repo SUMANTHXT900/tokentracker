@@ -68,7 +68,7 @@ fn candidate_roots() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Start watcher once per process. Safe to call from `.setup()`.
+  /// Start watcher once per process. Safe to call from `.setup()`.
 pub fn start_watcher(app: AppHandle) {
     let already = app
         .try_state::<WatcherState>()
@@ -80,6 +80,7 @@ pub fn start_watcher(app: AppHandle) {
 
     let (tx, rx) = std::sync::mpsc::channel::<()>();
     let roots = candidate_roots();
+    let app_for_thread = app.clone();
 
     if roots.is_empty() {
         if let Some(state) = app.try_state::<WatcherState>() {
@@ -92,16 +93,31 @@ pub fn start_watcher(app: AppHandle) {
 
     std::thread::spawn(move || {
         let tx_clone = tx.clone();
+        let app_thread = app_for_thread.clone();
         let mut watcher: RecommendedWatcher = match Watcher::new(
             move |res: Result<notify::Event, notify::Error>| {
-                if res.is_ok() {
-                    let _ = tx_clone.send(());
+                match res {
+                    Ok(_) => {
+                        let _ = tx_clone.send(());
+                    }
+                    Err(e) => {
+                        // Surface notify errors instead of dropping them silently.
+                        eprintln!("tokentracker: watcher error: {e}");
+                    }
                 }
             },
             notify::Config::default().with_poll_interval(Duration::from_secs(2)),
         ) {
             Ok(w) => w,
-            Err(_) => return,
+            Err(e) => {
+                if let Some(state) = app_thread.try_state::<WatcherState>() {
+                    if let Ok(mut errs) = state.errors.lock() {
+                        errs.push(format!("watcher init failed: {e}"));
+                        errs.truncate(10);
+                    }
+                }
+                return;
+            }
         };
         for root in roots {
             let _ = watcher.watch(&root, RecursiveMode::Recursive);
@@ -125,19 +141,24 @@ pub fn start_watcher(app: AppHandle) {
             if got {
                 if let Some(state) = app_clone.try_state::<WatcherState>() {
                     if let Ok(mut p) = state.pending.lock() {
-                        *p += 1;
+                        *p = p.saturating_add(1).min(500);
                     }
                 }
-                // Debounce: wait 3s quiet, draining bursts.
-                sleep(TDuration::from_secs(3)).await;
+                // Debounce: 500ms quiet, draining bursts. Throttle: ≥2s between emits.
+                sleep(TDuration::from_millis(500)).await;
                 while rx.try_recv().is_ok() {}
-                if last_emit.elapsed() < Duration::from_secs(5) {
-                    continue;
-                }
-                last_emit = std::time::Instant::now();
                 if let Some(state) = app_clone.try_state::<WatcherState>() {
                     if let Ok(mut p) = state.pending.lock() {
                         *p = 0;
+                    }
+                }
+                if last_emit.elapsed() < Duration::from_secs(2) {
+                    continue;
+                }
+                last_emit = std::time::Instant::now();
+                if let Some(app_state) = app_clone.try_state::<crate::AppState>() {
+                    if let Ok(mut l) = app_state.last_scan_at.lock() {
+                        *l = Some(chrono::Utc::now().to_rfc3339());
                     }
                 }
                 let _ = app_clone.emit(

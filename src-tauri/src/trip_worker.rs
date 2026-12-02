@@ -30,6 +30,29 @@ pub fn start_trip_worker(app: AppHandle) {
                 continue;
             }
 
+            // Single shared scan per tick: derive all idle last-activity maxima
+            // from one snapshot instead of N full priced scans.
+            let pricing = app
+                .try_state::<crate::AppState>()
+                .and_then(|state| state.pricing());
+            let shared_rows: Option<Vec<crate::adapter::UnifiedRowDTO>> =
+                if candidates.iter().any(|t| t.stop_mode == "idle") {
+                    match crate::adapter::parse_to_snapshot_async(
+                        None,
+                        None,
+                        None,
+                        None,
+                        pricing,
+                    )
+                    .await
+                    {
+                        Ok(snap) => Some(snap.rows),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+
             for trip in candidates {
                 // Single clock read per trip so the check and the close agree.
                 let now = now_ms();
@@ -46,28 +69,20 @@ pub fn start_trip_worker(app: AppHandle) {
                         None => (None, 0),
                     }
                 } else if trip.stop_mode == "idle" {
-                    // Idle needs last activity: scan trip-scoped rows, take max ts.
-                    // One priced scan per idle trip per minute (only while active).
-                    let pricing = app
-                        .try_state::<crate::AppState>()
-                        .and_then(|state| state.pricing());
-                    let last = match crate::adapter::parse_to_snapshot_async(
-                        None,
-                        trip.clients.clone(),
-                        None,
-                        None,
-                        pricing,
-                    )
-                    .await
-                    {
-                        Ok(snap) => snap
-                            .rows
-                            .iter()
-                            .filter(|r| r.timestamp >= trip.started_at_ms)
+                    // Idle needs last activity: filter the shared tick snapshot.
+                    let last = shared_rows.as_ref().and_then(|rows| {
+                        rows.iter()
+                            .filter(|r| {
+                                r.timestamp >= trip.started_at_ms
+                                    && trip
+                                        .clients
+                                        .as_ref()
+                                        .map(|c| c.contains(&r.client))
+                                        .unwrap_or(true)
+                            })
                             .map(|r| r.timestamp)
-                            .max(),
-                        Err(_) => None,
-                    };
+                            .max()
+                    });
                     match crate::trips::check_auto_stop(&trip, now, last) {
                         Some(reason) => {
                             let anchor = last.unwrap_or(trip.started_at_ms);

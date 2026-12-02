@@ -1,12 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { PieChart } from "echarts/charts";
+import { TooltipComponent, LegendComponent } from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
 import { ArrowRight, Cube } from "@phosphor-icons/react";
 import type { ModelRowDTO } from "../lib/tauri";
 import { fmtCost, fmtCostPrecise, fmtPct, fmtTokens } from "../lib/format";
 import { getClientVisual } from "../lib/client-color";
 import { cn } from "../lib/cn";
 import TooltipCard from "./TooltipCard";
+
+echarts.use([PieChart, TooltipComponent, LegendComponent, CanvasRenderer]);
 
 /** Phosphor, amber, teal, rose, fog, slate. No purple or blue, by design. */
 const PALETTE = ["#35D99A", "#E8A33D", "#4CC9C0", "#E26D7E", "#C2C8D1", "#5F6570"];
@@ -232,10 +237,9 @@ function RankedRows({
         return (
           <motion.li
             key={`${m.client}:${m.model}`}
-            initial={reduceMotion ? false : { opacity: 0, y: 8 }}
-            whileInView={{ opacity: 1, y: 0 }}
-            viewport={{ once: true }}
-            transition={{ duration: 0.45, delay: reduceMotion ? 0 : i * 0.04, ease: EASE }}
+            initial={reduceMotion ? false : { opacity: 0 }}
+            animate={{ opacity: 1 }}
+            transition={{ duration: 0.3, delay: reduceMotion ? 0 : Math.min(i * 0.02, 0.2), ease: EASE }}
             className="space-y-1"
           >
             <div className="flex min-w-0 items-center gap-2">
@@ -300,9 +304,7 @@ export default function ModelDonut({
   const [metric, setMetric] = useState<Metric>("cost");
   /** Measured ring box — keeps the centre readout inside the donut hole. */
   const [box, setBox] = useState({ w: 0, h: 0 });
-  const reduceMotion = useReducedMotion() ?? false;
-
-  const totalCost = useMemo(() => models.reduce((a, m) => a + m.cost, 0), [models]);
+  const reduceMotion = useReducedMotion() ?? false;  const totalCost = useMemo(() => models.reduce((a, m) => a + m.cost, 0), [models]);
   // Free / $0 contributor models: never render a blank chart — share by tokens.
   const effectiveMetric: Metric = totalCost === 0 ? "tokens" : metric;
 
@@ -382,7 +384,7 @@ export default function ModelDonut({
           textStyle: {
             color: "#1b1b1d",
             fontSize: 12,
-            fontFamily: "'JetBrains Mono', monospace",
+            fontFamily: "var(--font-mono)",
           },
           // eslint-disable-next-line @typescript-eslint/no-explicit-any
           formatter: (params: any) => {
@@ -511,10 +513,9 @@ export default function ModelDonut({
     <motion.section
       aria-label="Model mix"
       initial={reduceMotion ? false : { opacity: 0, y: 16 }}
-      whileInView={{ opacity: 1, y: 0 }}
-      viewport={{ once: true, margin: "-32px" }}
-      transition={{ duration: 0.55, delay: 0.05, ease: EASE }}
-      className="flex h-full flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)]"
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.45, delay: 0.05, ease: EASE }}
+      className="flex h-full flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)] content-visibility-auto"
     >
       <div>
         <div className="flex items-center justify-between gap-2 border-b border-[#F0EDEF] pb-3">

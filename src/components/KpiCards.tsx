@@ -56,8 +56,7 @@ function fmtDayLabel(value: unknown): string {
   return `${MONTH_LABELS[month - 1]} ${day}`;
 }
 
-/** rAF count-up from the previously displayed value (never flashes from 0
- *  on refetch), instant when the user prefers reduced motion. */
+/** rAF count-up (throttled to ~15fps to avoid 60 full-tree reconciles). */
 function useCountUp(target: number, duration = 900): number {
   const reduceMotion = useReducedMotion() ?? false;
   const safeTarget = typeof target === "number" && Number.isFinite(target) ? target : 0;
@@ -75,13 +74,17 @@ function useCountUp(target: number, duration = 900): number {
       return;
     }
     let raf = 0;
+    let lastEmit = 0;
     const start = performance.now();
     const tick = (now: number) => {
       const t = Math.min(1, (now - start) / duration);
       const eased = 1 - Math.pow(1 - t, 3);
       const v = from + (safeTarget - from) * eased;
       shownRef.current = v;
-      setValue(v);
+      if (now - lastEmit >= 66 || t >= 1) {
+        lastEmit = now;
+        setValue(v);
+      }
       if (t < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -96,14 +99,14 @@ function Skeleton() {
       {[0, 1, 2, 3].map((i) => (
         <div
           key={i}
-          className="flex min-h-[228px] flex-col rounded-[22px] border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)]"
+          className="flex min-h-[184px] flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_8px_24px_-18px_rgba(16,24,40,0.28)]"
         >
           <div className="flex items-center justify-between gap-2">
             <div className="h-3 w-24 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
             <div className="h-7 w-7 animate-pulse rounded-full bg-zinc-100 motion-reduce:animate-none" />
           </div>
-          <div className="mt-5 h-11 w-36 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
-          <div className="mt-auto border-t border-[#F0EDEF] pt-3">
+          <div className="mt-4 h-11 w-36 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
+          <div className="mt-4 border-t border-[#F0EDEF] pt-3">
             <div className="flex min-h-[76px] flex-col justify-between gap-2">
               <div className="h-2.5 w-full animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
               <div className="h-3 w-32 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
@@ -187,9 +190,8 @@ function Card({
   return (
     <motion.div
       initial={reduceMotion ? false : { opacity: 0, y: 14 }}
-      whileInView={{ opacity: 1, y: 0 }}
-      viewport={{ once: true, margin: "-32px" }}
-      transition={{ duration: 0.55, delay: reduceMotion ? 0 : index * 0.06, ease: EASE }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.45, delay: reduceMotion ? 0 : Math.min(index * 0.04, 0.12), ease: EASE }}
       className="flex min-h-[184px] flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_8px_24px_-18px_rgba(16,24,40,0.28)] transition-colors duration-200 hover:border-[#CFCBD8]"
     >
       <div className="min-w-0">
@@ -595,20 +597,17 @@ export default function KpiCards({
               }}
             >
               {activityDays.map((day) => (
-                <TooltipCard
+                <span
                   key={day.date}
-                  content={`${fmtDayLabel(day.date)} · ${
+                  title={`${fmtDayLabel(day.date)} · ${
                     day.tokens > 0 ? `${fmtTokens(day.tokens)} tokens` : "no activity"
                   }`}
-                >
-                  <span
-                    className={cn(
-                      "block min-w-0 rounded-[2px]",
-                      day.tokens > 0 ? "bg-orange-600" : "bg-[#E4E1E8]",
-                    )}
-                    style={{ height: day.tokens > 0 ? "100%" : "30%" }}
-                  />
-                </TooltipCard>
+                  className={cn(
+                    "block min-w-0 rounded-[2px]",
+                    day.tokens > 0 ? "bg-orange-600" : "bg-[#E4E1E8]",
+                  )}
+                  style={{ height: day.tokens > 0 ? "100%" : "30%" }}
+                />
               ))}
             </div>
             <div className="tnum flex items-center justify-between pt-1 text-[11px]">

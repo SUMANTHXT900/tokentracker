@@ -14,7 +14,6 @@ import {
 } from "@phosphor-icons/react";
 import type { SessionRowDTO } from "../lib/tauri";
 import { cn } from "../lib/cn";
-import TooltipCard from "./TooltipCard";
 import ExpandableModal from "./ExpandableModal";
 import { getClientVisual } from "../lib/client-color";
 import { fmtCostPrecise, fmtDurationMs, fmtPct, fmtTokens } from "../lib/format";
@@ -739,47 +738,37 @@ export default function SessionsTable({
                             />
                           </button>
                           <div className="min-w-0 flex-1">
-                            <TooltipCard
-                              content={title ?? r.session_id}
-                              containerClassName="block"
+                            <div
+                              title={title ?? r.session_id}
+                              className={cn(
+                                "truncate",
+                                title
+                                  ? "font-semibold text-slate-900"
+                                  : "font-mono text-slate-700",
+                              )}
                             >
-                              <div
-                                className={cn(
-                                  "truncate",
-                                  title
-                                    ? "font-semibold text-slate-900"
-                                    : "font-mono text-slate-700",
-                                )}
-                              >
-                                {title ?? shortSessionId(r.session_id)}
-                              </div>
-                            </TooltipCard>
+                              {title ?? shortSessionId(r.session_id)}
+                            </div>
                             <div className="mt-1 flex flex-wrap items-center gap-1.5">
                               {showWorkspace && (
-                                <TooltipCard
-                                  content={
-                                    <span className="break-all">
-                                      {r.workspace_key || r.workspace_label}
-                                    </span>
-                                  }
+                                <span
+                                  title={r.workspace_key || r.workspace_label || undefined}
+                                  className="inline-flex max-w-40 items-center gap-1 truncate rounded bg-slate-100 px-1.5 py-px text-[10px] text-slate-500"
                                 >
-                                  <span className="inline-flex max-w-40 items-center gap-1 truncate rounded bg-slate-100 px-1.5 py-px text-[10px] text-slate-500">
-                                    <FolderOpen size={11} className="shrink-0 text-ink-3" />
-                                    <span className="truncate">{workspaceName}</span>
-                                  </span>
-                                </TooltipCard>
+                                  <FolderOpen size={11} className="shrink-0 text-ink-3" />
+                                  <span className="truncate">{workspaceName}</span>
+                                </span>
                               )}
                               {!!r.agent && (
-                                <TooltipCard content={r.agent}>
-                                  <span className="inline-flex max-w-32 items-center rounded border border-blue-200 bg-blue-50 px-1.5 py-px text-[10px] font-medium text-blue-700">
-                                    <span className="truncate">{r.agent}</span>
-                                  </span>
-                                </TooltipCard>
+                                <span
+                                  title={r.agent}
+                                  className="inline-flex max-w-32 items-center rounded border border-blue-200 bg-blue-50 px-1.5 py-px text-[10px] font-medium text-blue-700"
+                                >
+                                  <span className="truncate">{r.agent}</span>
+                                </span>
                               )}
                               <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10px] text-ink-3">
-                                <TooltipCard content={r.session_id}>
-                                  <span>{shortSessionId(r.session_id)}</span>
-                                </TooltipCard>
+                                <span title={r.session_id}>{shortSessionId(r.session_id)}</span>
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -821,16 +810,12 @@ export default function SessionsTable({
                       </td>
                       {/* Model */}
                       <td className="max-w-44 px-4 py-2.5 align-top">
-                        <TooltipCard
-                          content={
-                            <span className="break-words">
-                              {[r.model, ...(r.models ?? []).filter((m) => m !== r.model)].join(", ")}
-                            </span>
-                          }
-                          containerClassName="block"
+                        <div
+                          title={[r.model, ...(r.models ?? []).filter((m) => m !== r.model)].join(", ")}
+                          className="truncate font-mono text-slate-700"
                         >
-                          <div className="truncate font-mono text-slate-700">{r.model}</div>
-                        </TooltipCard>
+                          {r.model}
+                        </div>
                         {extraModels > 0 && (
                           <span
                             className="tnum mt-1 inline-block rounded-full border border-slate-200 bg-slate-50 px-1.5 py-px font-mono text-[10px] text-slate-500"
@@ -842,14 +827,9 @@ export default function SessionsTable({
                       </td>
                       {/* Last active */}
                       <td className="min-w-28 px-4 py-2.5 align-top">
-                        <TooltipCard
-                          content={fmtFull(r.last_seen)}
-                          containerClassName="block"
-                        >
-                          <div className="whitespace-nowrap font-medium text-slate-700">
-                            {fmtRelative(r.last_seen)}
-                          </div>
-                        </TooltipCard>
+                        <div title={fmtFull(r.last_seen)} className="whitespace-nowrap font-medium text-slate-700">
+                          {fmtRelative(r.last_seen)}
+                        </div>
                         <div className="mt-0.5 flex items-baseline gap-1.5 whitespace-nowrap text-[11px] text-ink-3">
                           <span className="min-w-0 truncate">{fmtTs(r.last_seen)}</span>
                           <span className="tnum shrink-0 rounded bg-slate-100 px-1 py-px font-mono text-[10px] text-slate-500">
@@ -863,15 +843,11 @@ export default function SessionsTable({
                       </td>
                       {/* Tokens */}
                       <td className="tnum min-w-20 whitespace-nowrap px-4 py-2.5 text-right align-top font-mono font-semibold text-slate-900">
-                        <TooltipCard content={r.tokens.toLocaleString()}>
-                          <span>{fmtTokens(r.tokens)}</span>
-                        </TooltipCard>
+                        <span title={r.tokens.toLocaleString()}>{fmtTokens(r.tokens)}</span>
                       </td>
                       {/* Cost */}
                       <td className="tnum min-w-20 whitespace-nowrap px-4 py-2.5 text-right align-top font-mono font-semibold text-blue-600">
-                        <TooltipCard
-                          content={isFree ? "Tokens recorded at no cost" : fmtCostPrecise(r.cost)}
-                        >
+                        <span title={isFree ? "Tokens recorded at no cost" : fmtCostPrecise(r.cost)}>
                           {isFree ? (
                             <span className="inline-block rounded-full border border-blue-200 bg-blue-50 px-2 py-px text-[10px] font-semibold text-blue-700">
                               Free
@@ -879,7 +855,7 @@ export default function SessionsTable({
                           ) : (
                             <span>{fmtCostPrecise(r.cost)}</span>
                           )}
-                        </TooltipCard>
+                        </span>
                       </td>
                     </tr>
 

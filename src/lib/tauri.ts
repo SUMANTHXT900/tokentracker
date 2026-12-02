@@ -171,6 +171,38 @@ export interface Filters {
   until: string | null; // YYYY-MM-DD
 }
 
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+/** Canonical filter: sorted/deduped clients, validated dates. Shared by Query keys + IPC. */
+export function normalizeFilters(f: Filters): Filters {
+  const clients = [...new Set((f.clients ?? []).map((c) => c.trim()).filter(Boolean))].sort();
+  let since = f.since?.trim() || null;
+  let until = f.until?.trim() || null;
+  if (since && !DATE_RE.test(since)) since = null;
+  if (until && !DATE_RE.test(until)) until = null;
+  if (since && until && since > until) {
+    // Clamp inverted ranges instead of sending a silently-empty scan.
+    const t = since;
+    since = until;
+    until = t;
+  }
+  return { clients, since, until };
+}
+
+export function filterKey(f: Filters): [string, string, string | null, string | null] {
+  const n = normalizeFilters(f);
+  return ["usage", n.clients.join(","), n.since, n.until];
+}
+
+/** Trailing-edge debounce for watcher invalidations (750ms). */
+export function debounceVoid(fn: () => void, ms: number): () => void {
+  let t = 0;
+  return () => {
+    window.clearTimeout(t);
+    t = window.setTimeout(fn, ms);
+  };
+}
+
 const EMPTY_SNAPSHOT: UsageSnapshotDTO = {
   rows: [],
   daily: [],
@@ -187,51 +219,43 @@ function hasTauriIpc(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
-async function safeInvoke<T>(cmd: string, args: Record<string, unknown>, fallback: T): Promise<T> {
-  try {
-    return await invoke<T>(cmd, args);
-  } catch {
-    return fallback;
-  }
-}
-
 export async function cmdSnapshot(f: Filters): Promise<UsageSnapshotDTO> {
+  const n = normalizeFilters(f);
   if (hasTauriIpc()) {
-    return safeInvoke<UsageSnapshotDTO>(
-      "get_usage_snapshot",
-      {
-        clients: f.clients.length > 0 ? f.clients : null,
-        since: f.since,
-        until: f.until,
-      },
-      EMPTY_SNAPSHOT,
-    );
+    // Throw on IPC failure: caching EMPTY_SNAPSHOT as success renders
+    // "zero usage" and suppresses retry/error UI.
+    return invoke<UsageSnapshotDTO>("get_usage_snapshot", {
+      clients: n.clients.length > 0 ? n.clients : null,
+      since: n.since,
+      until: n.until,
+    });
   }
 
   // Browser dev mode: fetch real tokscale-core snapshot from Vite bridge
   try {
+    const n2 = normalizeFilters(f);
     const params = new URLSearchParams();
-    if (f.clients.length > 0) params.set("clients", f.clients.join(","));
-    if (f.since) params.set("since", f.since);
-    if (f.until) params.set("until", f.until);
+    if (n2.clients.length > 0) params.set("clients", n2.clients.join(","));
+    if (n2.since) params.set("since", n2.since);
+    if (n2.until) params.set("until", n2.until);
     const qs = params.toString();
     const res = await fetch(`/__tokentracker/snapshot${qs ? `?${qs}` : ""}`);
     if (res.ok) {
       return (await res.json()) as UsageSnapshotDTO;
     }
-  } catch {
-    // ignore
+    throw new Error(`snapshot HTTP ${res.status}`);
+  } catch (e) {
+    // Browser with no bridge (file:// preview): surface error, don't fake zeros.
+    if (!hasTauriIpc() && typeof window !== "undefined" && window.location.protocol === "file:") {
+      return EMPTY_SNAPSHOT;
+    }
+    throw e;
   }
-  return EMPTY_SNAPSHOT;
 }
 
 export async function cmdRescan(): Promise<RescanResultDTO> {
   if (hasTauriIpc()) {
-    return safeInvoke<RescanResultDTO>(
-      "rescan_now",
-      {},
-      { scanned_files: 0, new_records: 0, took_ms: 0 },
-    );
+    return invoke<RescanResultDTO>("rescan_now", {});
   }
   try {
     const res = await fetch("/__tokentracker/rescan");
@@ -244,11 +268,7 @@ export async function cmdRescan(): Promise<RescanResultDTO> {
 
 export async function cmdLiveStatus(): Promise<LiveStatusDTO> {
   if (hasTauriIpc()) {
-    return safeInvoke<LiveStatusDTO>(
-      "get_live_status",
-      {},
-      { watching: false, last_scan_at: null, pending_files: 0, errors: [] },
-    );
+    return invoke<LiveStatusDTO>("get_live_status", {});
   }
   try {
     const res = await fetch("/__tokentracker/live-status");
@@ -317,13 +337,16 @@ export async function onTripStopped(
 }
 
 export function useSnapshot(f: Filters) {
+  const n = normalizeFilters(f);
   return useQuery({
-    queryKey: ["usage", f.clients, f.since, f.until],
-    queryFn: () => cmdSnapshot(f),
-    staleTime: 30_000,
-    gcTime: 5 * 60_000,
+    queryKey: filterKey(n),
+    queryFn: () => cmdSnapshot(n),
+    staleTime: 15_000,
+    gcTime: 10 * 60_000,
     placeholderData: (prev) => prev,
     refetchOnWindowFocus: false,
+    refetchOnMount: false,
+    structuralSharing: true,
     retry: 1,
   });
 }
@@ -332,9 +355,11 @@ export function useLiveStatus() {
   return useQuery({
     queryKey: ["live-status"],
     queryFn: cmdLiveStatus,
-    staleTime: 5_000,
+    staleTime: 10_000,
+    gcTime: 5 * 60_000,
     placeholderData: (prev) => prev,
     refetchOnWindowFocus: false,
+    retry: 1,
   });
 }
 
@@ -342,8 +367,15 @@ export function useTrips() {
   return useQuery({
     queryKey: ["trips"],
     queryFn: cmdListTrips,
-    staleTime: 5_000,
+    staleTime: 10_000,
+    gcTime: 5 * 60_000,
+    placeholderData: (prev) => prev,
+    refetchOnWindowFocus: false,
+    retry: 1,
     // Keep the live session / logbook fresh while a session is running.
+    // Poll is scoped: the shell enables this hook only on trips-adjacent pages
+    // via `enabled` in callers; 15s is the liveness fallback, watcher events
+    // are the primary freshness signal.
     refetchInterval: (query) => {
       const trips = query.state.data;
       return trips?.some((t) => t.active || !t.stopped_at) ? 15_000 : false;
@@ -356,8 +388,10 @@ export function useTripDetail(tripId: string | null, live: boolean) {
     queryKey: ["trip", tripId],
     queryFn: () => cmdGetTrip(tripId as string),
     enabled: !!tripId,
-    staleTime: 5_000,
+    staleTime: 10_000,
+    gcTime: 5 * 60_000,
     placeholderData: (prev) => prev,
+    refetchOnWindowFocus: false,
     retry: 1,
     refetchInterval: live ? 15_000 : false,
   });

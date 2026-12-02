@@ -9,7 +9,8 @@ const host = process.env.TAURI_DEV_HOST;
 
 function tokscaleRealDataBridge(): Plugin {
   const cache = new Map<string, { at: number; body: string }>();
-  let lastScanAt: string | null = new Date().toISOString();
+  const inflight = new Map<string, Promise<string>>();
+  let lastScanAt: string | null = null;
 
   const binPath = path.resolve(
     __dirname,
@@ -38,6 +39,8 @@ function tokscaleRealDataBridge(): Plugin {
 
   return {
     name: "tokscale-real-data-bridge",
+    // Dev-only: `configureServer` never runs in `vite build` / preview, so no
+    // production middleware leak. TTL 30s + in-flight dedup per key.
     configureServer(server) {
       server.middlewares.use(async (req, res, next) => {
         if (!req.url?.startsWith("/__tokentracker/")) {
@@ -61,7 +64,9 @@ function tokscaleRealDataBridge(): Plugin {
 
         if (url.pathname === "/__tokentracker/rescan") {
           const t0 = Date.now();
-          cache.clear();
+          // Scoped invalidation: keep the unfiltered entry, drop filtered keys.
+          for (const k of [...cache.keys()]) if (k !== "||") cache.delete(k);
+          inflight.clear();
           try {
             const json = await runDump([]);
             cache.set("||", { at: Date.now(), body: json });
@@ -83,27 +88,57 @@ function tokscaleRealDataBridge(): Plugin {
         }
 
         if (url.pathname === "/__tokentracker/snapshot") {
-          const clients = url.searchParams.get("clients") || "";
+          const rawClients = url.searchParams.get("clients") || "";
           const since = url.searchParams.get("since") || "";
           const until = url.searchParams.get("until") || "";
+          // Normalize: sort/dedupe clients, validate dates (YYYY-MM-DD, since<=until).
+          const clients = [...new Set(rawClients.split(",").map((s) => s.trim()).filter(Boolean))]
+            .sort()
+            .join(",");
+          const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+          if ((since && !DATE_RE.test(since)) || (until && !DATE_RE.test(until))) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: "invalid date, expected YYYY-MM-DD" }));
+            return;
+          }
+          if (since && until && since > until) {
+            res.statusCode = 400;
+            res.end(JSON.stringify({ error: "since must be <= until" }));
+            return;
+          }
           const key = `${clients}|${since}|${until}`;
           const cached = cache.get(key);
           if (cached && Date.now() - cached.at < 30_000) {
             res.end(cached.body);
             return;
           }
+          const existing = inflight.get(key);
+          if (existing) {
+            try {
+              const body = await existing;
+              res.end(body);
+            } catch (e) {
+              res.statusCode = 500;
+              res.end(JSON.stringify({ error: String(e) }));
+            }
+            return;
+          }
           const args: string[] = [];
           if (clients) args.push("--clients", clients);
           if (since) args.push("--since", since);
           if (until) args.push("--until", until);
+          const p = runDump(args);
+          inflight.set(key, p);
           try {
-            const json = await runDump(args);
+            const json = await p;
             cache.set(key, { at: Date.now(), body: json });
             lastScanAt = new Date().toISOString();
             res.end(json);
           } catch (e) {
             res.statusCode = 500;
             res.end(JSON.stringify({ error: String(e) }));
+          } finally {
+            inflight.delete(key);
           }
           return;
         }
@@ -117,6 +152,20 @@ function tokscaleRealDataBridge(): Plugin {
 export default defineConfig({
   plugins: [react(), tailwindcss(), tokscaleRealDataBridge()],
   clearScreen: false,
+  build: {
+    sourcemap: false,
+    chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          vendor: ["react", "react-dom"],
+          charts: ["echarts/core"],
+          motion: ["motion/react"],
+          query: ["@tanstack/react-query"],
+        },
+      },
+    },
+  },
   server: {
     port: 1420,
     strictPort: true,

@@ -123,11 +123,28 @@ export function useUpdater() {
 
   useEffect(() => {
     let cancelled = false;
+    let timer = 0;
     (async () => {
+      // Defer off the critical path: boot snapshot IPC wins over update check.
+      // requestIdleCallback when available, else 6s timeout.
+      await new Promise<void>((resolve) => {
+        const idle = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
+        if (typeof idle === "function") {
+          idle(() => resolve(), { timeout: 6000 });
+        } else {
+          timer = window.setTimeout(() => resolve(), 6000);
+        }
+      });
+      if (cancelled) return;
       try {
-        const update = await check();
-        if (cancelled) return;
-        applyResult(update);
+        const withTimeout = await Promise.race([
+          check(),
+          new Promise<null>((_, reject) =>
+            window.setTimeout(() => reject(new Error("update check timed out")), 20_000),
+          ),
+        ]);
+        if (cancelled || !withTimeout) return;
+        applyResult(withTimeout);
       } catch {
         // offline or no updater configured — stay silent
       } finally {
@@ -136,6 +153,7 @@ export function useUpdater() {
     })();
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
   }, [applyResult]);
 
@@ -144,10 +162,21 @@ export function useUpdater() {
     checkingRef.current = true;
     setCheckState({ kind: "checking" });
     setCheckError(null);
+    // Manual checks still time out instead of hanging the Settings UI.
+    const timer = window.setTimeout(() => {
+      if (checkingRef.current) {
+        checkingRef.current = false;
+        setCheckState({ kind: "failed", at: new Date().toISOString() });
+        setCheckError("The update check timed out. Check your connection, then Retry.");
+        setChecked(true);
+      }
+    }, 20_000);
     try {
       const update = await check();
+      window.clearTimeout(timer);
       applyResult(update);
     } catch (e) {
+      window.clearTimeout(timer);
       setCheckState({ kind: "failed", at: new Date().toISOString() });
       setCheckError(toUpdateError(e));
     } finally {

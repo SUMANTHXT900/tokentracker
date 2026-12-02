@@ -51,12 +51,12 @@ body {
     radial-gradient(1100px 560px at 50% -12%, rgba(0, 112, 235, 0.06), transparent 64%),
     radial-gradient(760px 500px at 92% 106%, rgba(0, 88, 188, 0.045), transparent 62%),
     radial-gradient(640px 460px at 2% 26%, rgba(0, 100, 203, 0.028), transparent 68%);
-  background-attachment: fixed;
+  background-attachment: scroll;
   color: #1a1b1f;
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
   font-variant-numeric: tabular-nums;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 /* Ultra-subtle tactile grain — pointer-events-none, above content, never scrolling. */
@@ -126,19 +126,32 @@ body::after {
   color: #1a1b1f;
 }
 
-/* Skeleton shimmer — spring bezier sweep, transform-safe */
-@keyframes shimmer {
+/* Skeleton shimmer — transform-safe sweep via pseudo-element */
+@keyframes shimmer-slide {
   0% {
-    background-position: -400px 0;
+    transform: translateX(-100%);
   }
   100% {
-    background-position: 400px 0;
+    transform: translateX(100%);
   }
 }
 .skeleton {
-  background: linear-gradient(90deg, rgba(238, 237, 243, 0.95) 25%, rgba(214, 213, 222, 0.95) 37%, rgba(238, 237, 243, 0.95) 63%);
-  background-size: 800px 100%;
-  animation: shimmer 1.6s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+  position: relative;
+  overflow: hidden;
+  background: rgba(238, 237, 243, 0.95);
+}
+.skeleton::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent 25%, rgba(214, 213, 222, 0.95) 50%, transparent 75%);
+  animation: shimmer-slide 1.6s cubic-bezier(0.32, 0.72, 0, 1) infinite;
+}
+
+/* Below-fold sections skip offscreen layout/paint. */
+.content-visibility-auto {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 420px;
 }
 
 /* Focus rings — visible blue outline + halo on every interactive element */
@@ -183,7 +196,8 @@ summary:focus-visible,
     transition-duration: 0.01ms !important;
   }
   .breathe,
-  .skeleton {
-    animation: none;
+  .skeleton,
+  .skeleton::after {
+    animation: none !important;
   }
 }

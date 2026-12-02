@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
@@ -38,6 +38,8 @@ import {
   cmdDeleteTrip,
   onUsageUpdated,
   onTripStopped,
+  debounceVoid,
+  normalizeFilters,
   type ModelRowDTO,
   type ProjectRowDTO,
 } from "./lib/tauri";
@@ -56,14 +58,37 @@ import TooltipCard from "./components/TooltipCard";
 import DateRangePicker from "./components/DateRangePicker";
 import ClientFilterDropdown from "./components/ClientFilterDropdown";
 import type { ClientStat } from "./components/ClientFilterDropdown";
-import TripSetupModal from "./components/TripSetupModal";
-import TripView from "./components/TripView";
-import SessionShareModal from "./components/SessionShareModal";
 import Titlebar from "./components/Titlebar";
-import PngCards from "./components/PngCards";
-import UsageDetail from "./components/UsageDetail";
 import { LoaderFive, LoaderThree } from "./components/Loaders";
 import { fmtBytes, useUpdater, UpdateToasts } from "./updater";
+
+// Heavy routes split out of the boot chunk: Trip/Share/Usage + html-to-image
+// are only fetched when the user opens them.
+const TripSetupModal = lazy(() => import("./components/TripSetupModal"));
+const TripView = lazy(() => import("./components/TripView"));
+const SessionShareModal = lazy(() => import("./components/SessionShareModal"));
+const PngCards = lazy(() => import("./components/PngCards"));
+const UsageDetail = lazy(() => import("./components/UsageDetail"));
+
+function ChartFallback() {
+  return (
+    <div aria-hidden className="rounded-2xl border border-[#E4E1E8] bg-white p-5">
+      <div className="h-4 w-32 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
+      <div className="mt-3 h-[200px] w-full animate-pulse rounded-xl bg-zinc-100 motion-reduce:animate-none" />
+    </div>
+  );
+}
+
+/** Isolated 1s clock: only this banner re-renders, never the App root. */
+function RunningElapsed({ startedAt }: { startedAt: string }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [startedAt]);
+  return <>{fmtDurationMs(now - new Date(startedAt).getTime())}</>;
+}
 
 type NavIcon = typeof SquaresFour;
 
@@ -262,19 +287,17 @@ function BootOverlay() {
 }
 
 export default function App() {
-  const {
-    page,
-    setPage,
-    clients,
-    setClients,
-    since,
-    until,
-    setRange,
-    focusTripId,
-    setFocusTripId,
-  } = useStore();
-  const filters = { clients, since, until };
-  const { data: snap, isFetching, isPending } = useSnapshot(filters);
+  const page = useStore((s) => s.page);
+  const setPage = useStore((s) => s.setPage);
+  const clients = useStore((s) => s.clients);
+  const setClients = useStore((s) => s.setClients);
+  const since = useStore((s) => s.since);
+  const until = useStore((s) => s.until);
+  const setRange = useStore((s) => s.setRange);
+  const focusTripId = useStore((s) => s.focusTripId);
+  const setFocusTripId = useStore((s) => s.setFocusTripId);
+  const filters = useMemo(() => normalizeFilters({ clients, since, until }), [clients, since, until]);
+  const { data: snap, isFetching, isPending, isError, refetch: refetchSnap } = useSnapshot(filters);
   // Client-scope stats must describe the current date range even while a filter
   // hides other clients, so this second query is deliberately unfiltered. When
   // no client is selected it shares the main query key and costs nothing.
@@ -310,19 +333,19 @@ export default function App() {
   const [presetDays, setPresetDays] = useState<number | null>(null);
   // Re-render at local midnight so "Today"/"Last 7 days" never describe
   // yesterday's window after the app has been left open overnight.
+  // 60s interval + visibility recalc: cheap, no day-long timer handle.
   const [dayTick, setDayTick] = useState(0);
   useEffect(() => {
-    let timer = 0;
-    const schedule = () => {
-      const now = new Date();
-      const next = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1);
-      timer = window.setTimeout(() => {
-        setDayTick((t) => t + 1);
-        schedule();
-      }, Math.max(1_000, next.getTime() - now.getTime() + 1_000));
+    const checkMidnight = () => setDayTick((t) => t + 1);
+    const timer = window.setInterval(checkMidnight, 60_000);
+    const onVis = () => {
+      if (document.visibilityState === "visible") checkMidnight();
     };
-    schedule();
-    return () => window.clearTimeout(timer);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVis);
+    };
   }, []);
   const updater = useUpdater();
   // Release-notes popup "Download now": land on Settings → App updates so the
@@ -349,22 +372,13 @@ export default function App() {
       return;
     }
     setPage("models");
-    // `AnimatePresence mode="wait"` holds the outgoing page for 320ms before
-    // Models mounts; wait past that exit, then anchor the matrix.
-    window.setTimeout(reveal, 420);
+    // Sync crossfade (~200ms), no wait gate: anchor after enter.
+    window.setTimeout(reveal, 240);
   }, [page, setPage]);
 
-  // One-second clock only while a session runs: resume card / banner elapsed.
-  const [clockNow, setClockNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!runningTripId) return;
-    setClockNow(Date.now());
-    const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [runningTripId]);
-  const runningElapsed = runningTrip
-    ? fmtDurationMs(clockNow - new Date(runningTrip.started_at).getTime())
-    : "";
+  const runningTripElapsedLabel = runningTrip ? (
+    <RunningElapsed startedAt={runningTrip.started_at} />
+  ) : null;
 
   // Collapsible rail: pinned preference + transient hover/focus reveal.
   // App-local only (store.ts untouched); preference persists in localStorage.
@@ -391,15 +405,21 @@ export default function App() {
   // Stable client scope: the unfiltered stats snapshot carries every client,
   // even while the table is scoped to one. Accumulate the union so selecting a
   // client never hides the rest; adopt directly when nothing is filtered.
+  // O(n) via Set — no quadratic includes on large client lists.
   const [seenClients, setSeenClients] = useState<string[]>([]);
   useEffect(() => {
     const source = statsSnap ?? snap;
     if (!source) return;
     setSeenClients((prev) => {
       if (clients.length === 0) return [...source.clients];
+      const seen = new Set<string>();
       const ordered: string[] = [];
-      for (const c of source.clients) if (!ordered.includes(c)) ordered.push(c);
-      for (const c of prev) if (!ordered.includes(c)) ordered.push(c);
+      for (const c of [...source.clients, ...prev]) {
+        if (!seen.has(c)) {
+          seen.add(c);
+          ordered.push(c);
+        }
+      }
       return ordered;
     });
   }, [statsSnap, snap, clients]);
@@ -437,26 +457,29 @@ export default function App() {
   }, [statsSnap, statsPlaceholder, statsKey]);
   const clientStats = statsState.key === statsKey ? statsState.map : {};
 
-  // Live watcher: Tauri emits usage://updated on fs change → refetch snapshot
-  // (placeholderData keeps old UI, no flash). Browser dev: no-op.
+  // Live watcher: Tauri emits usage://updated on fs change → debounced refetch
+  // (placeholderData keeps old UI, no flash). Single subscription, no
+  // re-subscribe on trip change; running id read via ref to avoid storms.
+  const runningTripIdRef = useRef(runningTripId);
+  runningTripIdRef.current = runningTripId;
   useEffect(() => {
-    let unlisten: (() => void) | undefined;
-    onUsageUpdated(() => {
+    const debounced = debounceVoid(() => {
       queryClient.invalidateQueries({ queryKey: ["usage"] });
       queryClient.invalidateQueries({ queryKey: ["live-status"] });
-      // Keep the open/running session summary in step with the watcher even
-      // between its own 15s polls.
-      if (runningTripId) {
-        queryClient.invalidateQueries({ queryKey: ["trip", runningTripId] });
+      const rid = runningTripIdRef.current;
+      if (rid) {
+        queryClient.invalidateQueries({ queryKey: ["trip", rid] });
       }
-      // Static text: identical value dedupes in React, so screen readers
-      // are not re-announced on every background watcher tick.
       setScanMsg("Auto-updated");
+    }, 750);
+    let unlisten: (() => void) | undefined;
+    onUsageUpdated(() => {
+      debounced();
     }).then((u) => {
       unlisten = u;
     });
     return () => unlisten?.();
-  }, [queryClient, runningTripId]);
+  }, [queryClient]);
 
   // Focus auto-stop: backend emits trip://stopped → refresh list/detail and
   // announce a human label. Never clear focusTripId: the final summary stays
@@ -591,6 +614,19 @@ export default function App() {
   );
 
   const loading = isPending && !snap;
+  const snapError = isError ? (
+    <div role="alert" className="rounded-2xl border border-red-200 bg-red-50 px-4 py-3 text-[13px] text-red-700">
+      <p className="font-semibold">Couldn’t load usage data.</p>
+      <p className="mt-0.5">The local scanner failed or returned bad data. Your logs are untouched.</p>
+      <button
+        type="button"
+        onClick={() => void refetchSnap()}
+        className="mt-2 inline-flex items-center rounded-full bg-red-600 px-3 py-1 text-[12px] font-semibold text-white hover:bg-red-700"
+      >
+        Retry
+      </button>
+    </div>
+  ) : null;
   const syncStamp = live?.last_scan_at
     ? new Date(live.last_scan_at).toLocaleTimeString([], { hour12: false })
     : null;
@@ -870,6 +906,7 @@ export default function App() {
       <main id="main-content" className="relative min-w-0 flex-1">
         <AnimatePresence>{loading && <BootOverlay />}</AnimatePresence>
         <div className="mx-auto min-w-0 w-full max-w-[1600px] space-y-5 px-4 py-6 sm:px-6">
+          {snapError}
           {/* Compact instrument header: title + client scope + time range */}
           <header className="flex min-h-12 flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
             <div className="flex min-w-0 items-baseline gap-2.5">
@@ -926,7 +963,7 @@ export default function App() {
                     </p>
                   </div>
                   <span className="tnum shrink-0 whitespace-nowrap font-mono text-[11px] text-ink-2">
-                    {runningElapsed}
+                    {runningTripElapsedLabel}
                   </span>
                   <button
                     type="button"
@@ -953,14 +990,14 @@ export default function App() {
             </motion.div>
           )}
 
-          {/* Page body — spring crossfade on navigation (transform/opacity only) */}
-          <AnimatePresence mode="wait">
+          {/* Page body — opacity-only crossfade, no wait gate (instant nav) */}
+          <AnimatePresence mode="sync">
             <motion.div
               key={page}
-              initial={{ opacity: 0, y: 10 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.32, ease: [0.32, 0.72, 0, 1] }}
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.18, ease: [0.32, 0.72, 0, 1] }}
               className="min-w-0 space-y-4"
             >
               {page === "overview" && (
@@ -1009,20 +1046,26 @@ export default function App() {
 
               {page === "calendar" && <Heatmap days={snap?.daily ?? []} contextDays={statsSnap?.daily ?? snap?.daily ?? []} />}
 
-              {page === "usage" && <UsageDetail clients={clients} />}
+              {page === "usage" && (
+                <Suspense fallback={<ChartFallback />}>
+                  <UsageDetail clients={clients} />
+                </Suspense>
+              )}
 
               {page === "trips" && (
                 <div className="space-y-4">
                   {focusTrip ? (
                     <>
                       {focusStatus}
-                      <TripView
-                        tripId={focusTrip.trip_id}
-                        live={!focusTrip.stopped_at}
-                        summary={focusTrip}
-                        onBack={() => setFocusTripId(null)}
-                        onShare={() => setShareTripId(focusTrip.trip_id)}
-                      />
+                      <Suspense fallback={<ChartFallback />}>
+                        <TripView
+                          tripId={focusTrip.trip_id}
+                          live={!focusTrip.stopped_at}
+                          summary={focusTrip}
+                          onBack={() => setFocusTripId(null)}
+                          onShare={() => setShareTripId(focusTrip.trip_id)}
+                        />
+                      </Suspense>
                     </>
                   ) : (
                     <>
@@ -1114,7 +1157,7 @@ export default function App() {
                             className="tnum shrink-0 whitespace-nowrap rounded-full border border-[#e5e5ea] bg-white px-2.5 py-1 font-mono text-[11px] text-[#414755]"
                             title="Elapsed focus time"
                           >
-                            {runningElapsed}
+                            {runningTripElapsedLabel}
                           </span>
                           <button
                             type="button"
@@ -1235,7 +1278,7 @@ export default function App() {
                                   new Date(t.stopped_at).getTime() -
                                     new Date(t.started_at).getTime(),
                                 )
-                              : fmtDurationMs(clockNow - new Date(t.started_at).getTime());
+                              : null;
                             const reason = t.stop_reason
                               ? {
                                   label: stopReasonLabel(t.stop_reason),
@@ -1309,7 +1352,9 @@ export default function App() {
                                   </div>
                                   <div className="min-w-0">
                                     <dt className="text-ink-3">Length</dt>
-                                    <dd className="mt-0.5 whitespace-nowrap text-[#1a1b1f]">{dur}</dd>
+                                    <dd className="mt-0.5 whitespace-nowrap text-[#1a1b1f]">
+                                      {dur ?? <RunningElapsed startedAt={t.started_at} />}
+                                    </dd>
                                   </div>
                                 </dl>
                                 <div className="flex shrink-0 items-center gap-1 sm:ml-auto sm:justify-end">
@@ -1405,7 +1450,11 @@ export default function App() {
                 </div>
               )}
 
-              {page === "cards" && <PngCards snap={snap} />}
+              {page === "cards" && (
+                <Suspense fallback={<ChartFallback />}>
+                  <PngCards snap={snap} />
+                </Suspense>
+              )}
 
               {page === "settings" && (
                 <SettingsView
@@ -1426,19 +1475,23 @@ export default function App() {
       </div>
 
       {tripModal && (
-        <TripSetupModal
-          onClose={() => setTripModal(false)}
-          allClients={knownClients}
-          running={!!runningTrip}
-          onStarted={(trip) => {
-            openFocusTrip(trip.trip_id);
-            setPage("trips");
-            queryClient.invalidateQueries({ queryKey: ["trips"] });
-          }}
-        />
+        <Suspense fallback={null}>
+          <TripSetupModal
+            onClose={() => setTripModal(false)}
+            allClients={knownClients}
+            running={!!runningTrip}
+            onStarted={(trip) => {
+              openFocusTrip(trip.trip_id);
+              setPage("trips");
+              queryClient.invalidateQueries({ queryKey: ["trips"] });
+            }}
+          />
+        </Suspense>
       )}
       {shareTripId && (
-        <SessionShareModal tripId={shareTripId} onClose={() => setShareTripId(null)} />
+        <Suspense fallback={null}>
+          <SessionShareModal tripId={shareTripId} onClose={() => setShareTripId(null)} />
+        </Suspense>
       )}
       <UpdateToasts updater={updater} onDownloadNow={goDownloadUpdate} />
     </div>

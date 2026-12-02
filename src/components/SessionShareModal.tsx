@@ -15,7 +15,7 @@ import {
   useState,
 } from "react";
 import type { CSSProperties, ReactNode, RefObject } from "react";
-import { toBlob, toPng } from "html-to-image";
+// html-to-image is lazy-loaded inside export handlers (never in boot chunk).
 import {
   ArrowClockwise,
   Check,
@@ -284,6 +284,40 @@ function StatusPill({
 /* Chrome                                                              */
 /* ------------------------------------------------------------------ */
 
+function SessionStars({
+  theme,
+  w,
+  h,
+  seed,
+}: {
+  theme: CardTheme;
+  w: number;
+  h: number;
+  seed: string;
+}) {
+  const stars = useMemo(() => starPoints(seed, Math.round((w * h) / 5200), w, h), [seed, w, h]);
+  return (
+    <svg
+      width={w}
+      height={h}
+      style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
+      aria-hidden
+      focusable="false"
+    >
+      {stars.map((s, i) => (
+        <circle
+          key={i}
+          cx={s.x}
+          cy={s.y}
+          r={s.r}
+          fill={i % 3 === 0 ? theme.accent : "#ffffff"}
+          opacity={s.o}
+        />
+      ))}
+    </svg>
+  );
+}
+
 function SessionChrome({
   theme,
   w,
@@ -387,27 +421,7 @@ function SessionChrome({
   }
 
   if (theme.chrome === "starfield") {
-    const stars = starPoints(seed, Math.round((w * h) / 5200), w, h);
-    return (
-      <svg
-        width={w}
-        height={h}
-        style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
-        aria-hidden
-        focusable="false"
-      >
-        {stars.map((s, i) => (
-          <circle
-            key={i}
-            cx={s.x}
-            cy={s.y}
-            r={s.r}
-            fill={i % 3 === 0 ? theme.accent : "#ffffff"}
-            opacity={s.o}
-          />
-        ))}
-      </svg>
-    );
+    return <SessionStars theme={theme} w={w} h={h} seed={seed} />;
   }
 
   const frame = theme.frame;
@@ -1679,29 +1693,36 @@ export default function SessionShareModal({
     maxWidth: "none",
   };
 
-  const renderOpts = (skipFonts: boolean) => ({
-    pixelRatio: 3,
+  const renderOpts = (skipFonts: boolean, pixelRatio: number) => ({
+    pixelRatio,
     backgroundColor: theme.canvas,
     style: captureStyle,
     skipFonts,
   });
 
+  const errIsFont = (e: unknown) =>
+    /font|css|loaded|network/i.test(e instanceof Error ? e.message : String(e));
+
   const renderPng = async (node: HTMLElement): Promise<string> => {
+    const { toPng } = await import("html-to-image");
     try {
-      return await toPng(node, renderOpts(false));
-    } catch {
-      return await toPng(node, renderOpts(true));
+      return await toPng(node, renderOpts(false, 3));
+    } catch (e) {
+      if (!errIsFont(e)) throw e;
+      return await toPng(node, renderOpts(true, 3));
     }
   };
 
   const renderBlob = async (node: HTMLElement): Promise<Blob> => {
+    const { toBlob } = await import("html-to-image");
     let blob: Blob | null = null;
     try {
-      blob = await toBlob(node, renderOpts(false));
-    } catch {
+      blob = await toBlob(node, renderOpts(false, 3));
+    } catch (e) {
+      if (!errIsFont(e)) throw e;
       blob = null;
     }
-    if (!blob) blob = await toBlob(node, renderOpts(true));
+    if (!blob) blob = await toBlob(node, renderOpts(true, 3));
     if (!blob) throw new Error("renderer returned an empty image");
     return blob;
   };

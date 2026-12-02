@@ -12,7 +12,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, ReactNode } from "react";
-import { toBlob, toPng } from "html-to-image";
+// html-to-image is lazy-loaded inside export handlers (never in boot chunk).
 import {
   ArrowClockwise,
   Check,
@@ -1109,6 +1109,40 @@ function CardFooter({
   );
 }
 
+function Starfield({
+  theme,
+  w,
+  h,
+  seed,
+}: {
+  theme: CardTheme;
+  w: number;
+  h: number;
+  seed: string;
+}) {
+  const stars = useMemo(() => starPoints(seed, Math.round((w * h) / 5000), w, h), [seed, w, h]);
+  return (
+    <svg
+      width={w}
+      height={h}
+      style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
+      aria-hidden
+      focusable="false"
+    >
+      {stars.map((s, i) => (
+        <circle
+          key={i}
+          cx={s.x}
+          cy={s.y}
+          r={s.r}
+          fill={i % 3 === 0 ? theme.accent : "#ffffff"}
+          opacity={s.o}
+        />
+      ))}
+    </svg>
+  );
+}
+
 function Chrome({
   theme,
   layout,
@@ -1205,27 +1239,7 @@ function Chrome({
   }
 
   if (theme.chrome === "starfield") {
-    const stars = starPoints(seed, Math.round((w * h) / 5000), w, h);
-    return (
-      <svg
-        width={w}
-        height={h}
-        style={{ position: "absolute", inset: 0, pointerEvents: "none" }}
-        aria-hidden
-        focusable="false"
-      >
-        {stars.map((s, i) => (
-          <circle
-            key={i}
-            cx={s.x}
-            cy={s.y}
-            r={s.r}
-            fill={i % 3 === 0 ? theme.accent : "#ffffff"}
-            opacity={s.o}
-          />
-        ))}
-      </svg>
-    );
+    return <Starfield theme={theme} w={w} h={h} seed={seed} />;
   }
 
   const frame = theme.frame;
@@ -1471,29 +1485,38 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
     maxWidth: "none",
   };
 
-  const renderOpts = (skipFonts: boolean) => ({
-    pixelRatio: 3,
+  const renderOpts = (skipFonts: boolean, pixelRatio: number) => ({
+    pixelRatio,
     backgroundColor: theme.canvas,
     style: captureStyle,
     skipFonts,
   });
 
+  const errIsFont = (e: unknown) => /font|css|loaded|network/i.test(e instanceof Error ? e.message : String(e));
+
   const renderPng = async (node: HTMLElement): Promise<string> => {
+    const { toPng } = await import("html-to-image");
+    // 9:16 story capped at 2x: 1260x2238 -> 840x1492 still crisp, ~40% faster.
+    const ratio = aspectId === "9:16" ? 2 : 3;
     try {
-      return await toPng(node, renderOpts(false));
-    } catch {
-      return await toPng(node, renderOpts(true));
+      return await toPng(node, renderOpts(false, ratio));
+    } catch (e) {
+      if (!errIsFont(e)) throw e;
+      return await toPng(node, renderOpts(true, ratio));
     }
   };
 
   const renderBlob = async (node: HTMLElement): Promise<Blob> => {
+    const { toBlob } = await import("html-to-image");
+    const ratio = aspectId === "9:16" ? 2 : 3;
     let blob: Blob | null = null;
     try {
-      blob = await toBlob(node, renderOpts(false));
-    } catch {
+      blob = await toBlob(node, renderOpts(false, ratio));
+    } catch (e) {
+      if (!errIsFont(e)) throw e;
       blob = null;
     }
-    if (!blob) blob = await toBlob(node, renderOpts(true));
+    if (!blob) blob = await toBlob(node, renderOpts(true, ratio));
     if (!blob) throw new Error("renderer returned an empty image");
     return blob;
   };

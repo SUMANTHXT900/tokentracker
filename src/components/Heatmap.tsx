@@ -72,13 +72,17 @@ function useCountUp(target: number, duration = 900): number {
       return;
     }
     let raf = 0;
+    let lastEmit = 0;
     const start = performance.now();
     const tick = (now: number) => {
       const t = Math.min(1, (now - start) / duration);
       const eased = 1 - Math.pow(1 - t, 3);
       const v = from + (safeTarget - from) * eased;
       shownRef.current = v;
-      setValue(v);
+      if (now - lastEmit >= 66 || t >= 1) {
+        lastEmit = now;
+        setValue(v);
+      }
       if (t < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -296,10 +300,13 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
   useEffect(() => {
     const el = gridRef.current;
     if (!el) return;
-    setGridW(el.getBoundingClientRect().width);
+    setGridW((prev) => {
+      const w = el.getBoundingClientRect().width;
+      return prev === w ? prev : w;
+    });
     const ro = new ResizeObserver((entries) => {
       const w = entries[0]?.contentRect.width;
-      if (typeof w === "number" && w > 0) setGridW(w);
+      if (typeof w === "number" && w > 0) setGridW((prev) => (prev === w ? prev : w));
     });
     ro.observe(el);
     return () => ro.disconnect();
@@ -461,10 +468,9 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
     <motion.section
       aria-label="Coding cadence"
       initial={reduceMotion ? false : { opacity: 0, y: 16 }}
-      whileInView={{ opacity: 1, y: 0 }}
-      viewport={{ once: true, margin: "-32px" }}
-      transition={{ duration: 0.55, delay: 0.1, ease: EASE }}
-      className="flex h-full flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)]"
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.45, delay: 0.08, ease: EASE }}
+      className="flex h-full flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)] content-visibility-auto"
     >
       <div>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F0EDEF] pb-3">

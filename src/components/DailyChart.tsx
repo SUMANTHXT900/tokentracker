@@ -1,10 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import * as echarts from "echarts";
+import * as echarts from "echarts/core";
+import { LineChart, type LineSeriesOption } from "echarts/charts";
+import {
+  GridComponent,
+  TooltipComponent,
+  TitleComponent,
+} from "echarts/components";
+import { CanvasRenderer } from "echarts/renderers";
 import { ChartLine } from "@phosphor-icons/react";
 import type { DailyDTO } from "../lib/tauri";
 import { fmtCost, fmtCostPrecise, fmtTokens } from "../lib/format";
 import { cn } from "../lib/cn";
+
+echarts.use([LineChart, GridComponent, TooltipComponent, TitleComponent, CanvasRenderer]);
 
 type Metric = "tokens" | "cost" | "messages";
 
@@ -134,6 +143,15 @@ function fmtCountAxis(v: number): string {
   return `${Math.round(v)}`;
 }
 
+/** Escape data-derived strings before interpolating into tooltip HTML. */
+function esc(s: unknown): string {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
 /** rAF count-up from the previously displayed value (never flashes from 0
  *  on refetch or metric switch), instant when the user prefers reduced motion. */
 function useCountUp(target: number, duration = 900): number {
@@ -153,13 +171,17 @@ function useCountUp(target: number, duration = 900): number {
       return;
     }
     let raf = 0;
+    let lastEmit = 0;
     const start = performance.now();
     const tick = (now: number) => {
       const t = Math.min(1, (now - start) / duration);
       const eased = 1 - Math.pow(1 - t, 3);
       const v = from + (safeTarget - from) * eased;
       shownRef.current = v;
-      setValue(v);
+      if (now - lastEmit >= 66 || t >= 1) {
+        lastEmit = now;
+        setValue(v);
+      }
       if (t < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
@@ -171,8 +193,11 @@ function useCountUp(target: number, duration = 900): number {
 function ChartSkeleton() {
   return (
     <div aria-hidden className="rounded-2xl border border-[#E4E1E8] bg-white p-5">
-      <div className="h-4 w-32 animate-pulse rounded bg-zinc-100" />
-      <div className="mt-3 h-[360px] w-full animate-pulse rounded-xl bg-zinc-100" />
+      <div className="h-4 w-32 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
+      <div className="tnum mt-2.5 flex items-center gap-2.5 font-mono text-[11px]">
+        <div className="h-4 w-40 animate-pulse rounded bg-zinc-100 motion-reduce:animate-none" />
+      </div>
+      <div className="mt-3 h-[360px] w-full animate-pulse rounded-xl bg-zinc-100 motion-reduce:animate-none" />
     </div>
   );
 }
@@ -251,7 +276,7 @@ export default function DailyChart({
         })()
       : [];
 
-    const lineSeries: echarts.LineSeriesOption[] = isTokens
+    const lineSeries: LineSeriesOption[] = isTokens
       ? shown.map((s) => {
           const vals = sorted.map((d) => tokenSeriesValue(d, s.key));
           return {
@@ -315,7 +340,7 @@ export default function DailyChart({
           padding: [10, 12],
           extraCssText:
             "border-radius: 12px; box-shadow: 0 12px 32px -12px rgba(0,0,0,0.18);max-width:280px;white-space:normal;",
-          textStyle: { color: "#1b1b1d", fontSize: 12, fontFamily: "'JetBrains Mono', monospace" },
+          textStyle: { color: "#1b1b1d", fontSize: 12, fontFamily: "var(--font-mono)" },
           axisPointer: { lineStyle: { color: "rgba(0,88,188,0.35)" }, type: "line" },
           formatter: (params: unknown) => {
             const p = (Array.isArray(params) ? params[0] : params) as
@@ -338,8 +363,8 @@ export default function DailyChart({
                     ["Messages", `${toFinite(day.messages).toLocaleString()}`, "#717786"],
                   ];
             return `
-              <div style="min-width:168px;font-family:'JetBrains Mono',monospace">
-                <div style="font-size:11px;font-weight:600;color:#1b1b1d;margin-bottom:7px">${fmtDayLabel(day.date)}</div>
+              <div style="min-width:168px;font-family:var(--font-mono)">
+                <div style="font-size:11px;font-weight:600;color:#1b1b1d;margin-bottom:7px">${esc(fmtDayLabel(day.date))}</div>
                 ${rows
                   .map(
                     ([label, value, color]) => `
@@ -403,44 +428,37 @@ export default function DailyChart({
     }
   }, [safeDays, metric, reduceMotion, activeSeries]);
 
-  // Container-driven resize: sidebar / layout changes flow to the chart.
-  // ResizeObserver covers container shifts; window listener covers viewport
-  // zoom / scrollbar changes ECharts can't observe on the div alone.
+  // Container-driven resize: ResizeObserver alone covers container shifts
+  // and viewport changes affecting the div. Debounced to avoid resize storms.
   useEffect(() => {
     const el = ref.current;
     if (!el || !hasData) return;
     let ro: ResizeObserver | null = null;
+    let t = 0;
     try {
       ro = new ResizeObserver(() => {
-        try {
-          if (chartRef.current && !chartRef.current.isDisposed?.()) {
-            chartRef.current.resize();
+        window.clearTimeout(t);
+        t = window.setTimeout(() => {
+          try {
+            if (chartRef.current && !chartRef.current.isDisposed?.()) {
+              chartRef.current.resize();
+            }
+          } catch {
+            // resize on a torn-down instance must not crash the page
           }
-        } catch {
-          // resize on a torn-down instance must not crash the page
-        }
+        }, 150);
       });
       ro.observe(el);
     } catch {
       ro = null;
     }
-    const onWindowResize = () => {
-      try {
-        if (chartRef.current && !chartRef.current.isDisposed?.()) {
-          chartRef.current.resize();
-        }
-      } catch {
-        // ignore
-      }
-    };
-    window.addEventListener("resize", onWindowResize);
     return () => {
+      window.clearTimeout(t);
       try {
         ro?.disconnect();
       } catch {
         // ignore
       }
-      window.removeEventListener("resize", onWindowResize);
     };
   }, [hasData]);
 
@@ -488,10 +506,9 @@ export default function DailyChart({
     <motion.section
       aria-label="Daily throughput"
       initial={reduceMotion ? false : { opacity: 0, y: 16 }}
-      whileInView={{ opacity: 1, y: 0 }}
-      viewport={{ once: true, margin: "-32px" }}
-      transition={{ duration: 0.55, ease: EASE }}
-      className="rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)]"
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.45, ease: EASE }}
+      className="rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)] content-visibility-auto"
     >
       <div className="flex flex-col gap-3 border-b border-[#F0EDEF] pb-3 lg:flex-row lg:items-center lg:justify-between">
         <div className="min-w-0">
