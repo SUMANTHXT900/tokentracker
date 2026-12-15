@@ -430,7 +430,7 @@ export default function App() {
   }, []);
   // Defer the boot update check until the initial snapshot has settled (data
   // or error) so it never competes with the boot scan.
-  const updater = useUpdater(!!snap || isError);
+  const updater = useUpdater();
   const downloadTimerRef = useRef<number | null>(null);
   const modelsRevealTimerRef = useRef<number | null>(null);
   useEffect(

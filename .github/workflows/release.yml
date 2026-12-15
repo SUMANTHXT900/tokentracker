@@ -104,20 +104,36 @@ jobs:
           const sig = fs.readFileSync(exe + ".sig", "utf8").trim();
           if (!sig) { console.error("FAIL: empty signature for " + exe); process.exit(1); }
           const exeName = path.basename(exe);
+          const msi = all.find((f) => f.endsWith(".msi"));
+          if (!msi) { console.error("FAIL: no .msi under bundle tree"); process.exit(1); }
+          const msiSig = fs.readFileSync(msi + ".sig", "utf8").trim();
+          if (!msiSig) { console.error("FAIL: empty signature for " + msi); process.exit(1); }
+          const msiName = path.basename(msi);
           // Stable evergreen filename: lets the README download button point
           // at .../releases/latest/download/<stable> without a per-release
           // edit. The versioned exe stays the signed artifact of record.
           const stableName = "tokentracker-setup-x64.exe";
           fs.copyFileSync(exe, stableName);
           console.log("stable copy -> " + stableName);
+          const baseUrl = "https://github.com/" + repo + "/releases/download/" + tag + "/";
           const latest = {
-            version: tag,
+            // Canonical semver without the tag prefix (tauri-action convention);
+            // the plugin trims a leading "v" today, but never rely on it.
+            version: tag.replace(/^v/, ""),
             notes: "tokentracker " + tag,
             pub_date: new Date().toISOString(),
             platforms: {
               "windows-x86_64": {
                 signature: sig,
-                url: "https://github.com/" + repo + "/releases/download/" + tag + "/" + exeName,
+                url: baseUrl + exeName,
+              },
+              "windows-x86_64-nsis": {
+                signature: sig,
+                url: baseUrl + exeName,
+              },
+              "windows-x86_64-msi": {
+                signature: msiSig,
+                url: baseUrl + msiName,
               },
             },
           };

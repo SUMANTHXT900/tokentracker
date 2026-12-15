@@ -22,6 +22,10 @@ export type UpdateDownloadState =
 const STALL_TIMEOUT_MS = 60_000;
 /** Hard ceiling for check + download + install before surfacing a timeout. */
 const OVERALL_TIMEOUT_MS = 10 * 60_000;
+/** Rust-side request timeout for manifest checks. The JS race timers use
+ *  CHECK_TIMEOUT_MS + 5s as a backstop so a slow-but-valid response is not
+ *  failed just before the backend answers. */
+const CHECK_TIMEOUT_MS = 30_000;
 
 /** Turn plugin/backend failures into actionable copy with a next step. */
 function toUpdateError(e: unknown): string {
@@ -58,11 +62,13 @@ function closeUpdateHandle(update: Awaited<ReturnType<typeof check>> | null | un
 }
 
 /**
- * @param ready Gate for the deferred boot update check. The shell passes
- *   `true` once the initial snapshot has settled (data or error) so the
- *   update check never competes with the boot scan.
+ * The boot check is scheduled from mount on an idle callback (≤6s deferral)
+ * and deliberately does NOT wait for the usage snapshot: the check is a
+ * small Rust-side network request, and gating it on first-scan completion
+ * made updates appear dead on machines with large agent logs (the scan can
+ * take minutes, so the check — and any update offer — never fired).
  */
-export function useUpdater(ready = true) {
+export function useUpdater() {
   const [available, setAvailable] = useState<null | {
     version: string;
     body: string | undefined;
@@ -132,27 +138,27 @@ export function useUpdater(ready = true) {
       const at = new Date().toISOString();
       setLastCheckedAt(at);
       setCheckError(null);
+      // Plugin contract: check() resolves non-null iff an update is
+      // available. (`available` is deprecated and always true — the old
+      // code branched on it inconsistently between check and download.)
       if (update) {
         const version = update.version;
         const body = update.body;
-        const availableNow = update.available !== false;
         // Metadata-only handle: the real download re-checks on click, so
         // release this backend resource immediately instead of leaking it.
         closeUpdateHandle(update);
-        if (availableNow) {
-          setAvailable({ version, body });
-          if (!activeDownloadRef.current) {
-            setDownload({ kind: "idle" });
-          }
-          // A fresh offer un-snoozes the announcer.
-          setSnoozed(false);
-          // Re-offered version we already installed this session = the binary
-          // is simply still old until restart — pending, not a fresh offer.
-          // (Feed has no update at all → definitely not pending.)
-          setRestartPending(installedVersionRef.current != null && version === installedVersionRef.current);
-          setCheckState({ kind: "idle" });
-          return;
+        setAvailable({ version, body });
+        if (!activeDownloadRef.current) {
+          setDownload({ kind: "idle" });
         }
+        // A fresh offer un-snoozes the announcer.
+        setSnoozed(false);
+        // Re-offered version we already installed this session = the binary
+        // is simply still old until restart — pending, not a fresh offer.
+        // (Feed has no update at all → definitely not pending.)
+        setRestartPending(installedVersionRef.current != null && version === installedVersionRef.current);
+        setCheckState({ kind: "idle" });
+        return;
       }
       setAvailable(null);
       setRestartPending(false);
@@ -162,7 +168,6 @@ export function useUpdater(ready = true) {
   );
 
   useEffect(() => {
-    if (!ready) return;
     let cancelled = false;
     let timer = 0;
     let idleId: number | null = null;
@@ -201,7 +206,7 @@ export function useUpdater(ready = true) {
       let timedOut = false;
       let finished = false;
       try {
-        const checkPromise = check();
+        const checkPromise = check({ timeout: CHECK_TIMEOUT_MS });
         // If the timeout/stale path wins, release a handle that resolves later.
         const tracked = checkPromise.then((u) => {
           if (finished && u) closeUpdateHandle(u);
@@ -212,7 +217,7 @@ export function useUpdater(ready = true) {
           bootTimeoutRef.current = window.setTimeout(() => {
             timedOut = true;
             reject(new Error("update check timed out"));
-          }, 20_000);
+          }, CHECK_TIMEOUT_MS + 5_000);
         });
         update = await Promise.race([tracked, timeoutPromise]);
         if (timedOut || !isCurrent()) return;
@@ -267,7 +272,7 @@ export function useUpdater(ready = true) {
         w.cancelIdleCallback(idleId);
       }
     };
-  }, [ready, applyResult]);
+  }, [applyResult]);
 
   const checkNow = useCallback(async () => {
     if (checkingRef.current) return;
@@ -292,10 +297,10 @@ export function useUpdater(ready = true) {
       setCheckState({ kind: "failed", at });
       setCheckError("The update check timed out. Check your connection, then Retry.");
       setChecked(true);
-    }, 20_000);
+    }, CHECK_TIMEOUT_MS + 5_000);
     manualCheckTimerRef.current = timer;
     try {
-      update = await check();
+      update = await check({ timeout: CHECK_TIMEOUT_MS });
       if (!isCurrent()) return; // timed out or superseded — handle closed below
       applyResult(update);
       update = null; // applyResult already closed it
@@ -337,6 +342,12 @@ export function useUpdater(ready = true) {
     let update: Awaited<ReturnType<typeof check>> | null = null;
     let lastActivityAt = Date.now();
     let lastProgressEmit = 0;
+    // Stall detection only applies between the first byte and download
+    // finish: the manifest fetch (before Started) and the installer phase
+    // (after Finished) legitimately produce no progress events, and the old
+    // timer failed those phases spuriously after 60s.
+    let downloadStarted = false;
+    let installing = false;
     let stallTimer: number | null = null;
     let overallTimer: number | null = null;
     const clearTimers = () => {
@@ -369,7 +380,7 @@ export function useUpdater(ready = true) {
 
     // Watchdogs arm before check() so a hung manifest fetch stalls loudly too.
     stallTimer = window.setInterval(() => {
-      if (!isCurrent()) return;
+      if (!isCurrent() || !downloadStarted || installing) return;
       if (Date.now() - lastActivityAt > STALL_TIMEOUT_MS) {
         void fail("The download stalled — no data for a while. Check your connection, then Retry.");
       }
@@ -380,9 +391,9 @@ export function useUpdater(ready = true) {
     }, OVERALL_TIMEOUT_MS);
 
     try {
-      update = await check();
+      update = await check({ timeout: CHECK_TIMEOUT_MS });
       if (!isCurrent()) return;
-      if (!update?.available) {
+      if (!update) {
         clearTimers();
         activeDownloadRef.current = false;
         const at = new Date().toISOString();
@@ -403,6 +414,7 @@ export function useUpdater(ready = true) {
         if (!isCurrent()) return;
         lastActivityAt = Date.now();
         if (ev.event === "Started") {
+          downloadStarted = true;
           downloaded = 0;
           lastProgressEmit = Date.now();
           setDownload({
@@ -423,12 +435,13 @@ export function useUpdater(ready = true) {
             );
           }
         } else if (ev.event === "Finished") {
+          installing = true;
           // Bytes are all here; the awaited promise now finalizes the install.
           setDownload((prev) =>
             prev.kind === "working" ? { ...prev, bytes: downloaded, phase: "installing" } : prev,
           );
         }
-      });
+      }, { timeout: OVERALL_TIMEOUT_MS });
       if (!isCurrent()) return;
       clearTimers();
       activeDownloadRef.current = false;

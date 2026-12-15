@@ -1,7 +1,7 @@
 # Architecture — tokentracker
 
 > Local-first token/cost tracker. Tauri v2 + React + local log parsing through `tokscale-core`.
-> Status: reflects the v0.8.0 implementation. `package.json`, `src/`, and `src-tauri/Cargo.toml` are owned by their respective code; this document describes how they fit together.
+> Status: reflects the v0.8.1 implementation. `package.json`, `src/`, and `src-tauri/Cargo.toml` are owned by their respective code; this document describes how they fit together.
 
 ## 1. Engine
 
