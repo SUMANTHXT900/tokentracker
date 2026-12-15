@@ -149,20 +149,51 @@ function tokscaleRealDataBridge(): Plugin {
   };
 }
 
+/**
+ * Group heavy runtime libraries into stable, cacheable chunks.
+ *
+ * The old object form only matched `echarts/core`, leaving the rest of
+ * echarts/zrender/tslib in the entry chunk and forcing `charts` to be
+ * preloaded. Matching every module by package keeps each library whole:
+ * charts stay behind the lazy `import()` boundary, and the entry chunk only
+ * contains app code plus the unassigned small helpers.
+ */
+function manualChunks(id: string): string | undefined {
+  const normalized = id.replace(/\\/g, "/");
+  const marker = "/node_modules/";
+  const idx = normalized.indexOf(marker);
+  let rest: string;
+  if (idx !== -1) {
+    rest = normalized.slice(idx + marker.length);
+  } else if (normalized.startsWith("node_modules/")) {
+    rest = normalized.slice("node_modules/".length);
+  } else {
+    return undefined;
+  }
+  const [first, second] = rest.split("/");
+  if (!first) return undefined;
+  const pkg = first.startsWith("@") ? `${first}/${second ?? ""}` : first;
+  if (pkg === "echarts" || pkg === "zrender" || pkg === "tslib") return "charts";
+  if (pkg === "react" || pkg === "react-dom" || pkg === "scheduler") return "vendor";
+  if (pkg === "motion" || pkg === "framer-motion" || pkg === "motion-dom" || pkg === "motion-utils") {
+    return "motion";
+  }
+  if (pkg.startsWith("@tanstack/")) return "query";
+  return undefined;
+}
+
 export default defineConfig({
   plugins: [react(), tailwindcss(), tokscaleRealDataBridge()],
   clearScreen: false,
   build: {
     sourcemap: false,
-    chunkSizeWarningLimit: 600,
+    // The lazy ECharts chunk is ~504 kB (loaded only when Overview/Models
+    // charts mount); keep the threshold just above it so real regressions in
+    // other chunks still warn.
+    chunkSizeWarningLimit: 520,
     rollupOptions: {
       output: {
-        manualChunks: {
-          vendor: ["react", "react-dom"],
-          charts: ["echarts/core"],
-          motion: ["motion/react"],
-          query: ["@tanstack/react-query"],
-        },
+        manualChunks,
       },
     },
   },

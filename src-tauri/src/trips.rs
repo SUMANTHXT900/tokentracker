@@ -91,35 +91,59 @@ pub fn capture_baseline(trip: &TripConfig) -> TripConfig {
     trip.clone()
 }
 
+/// True when `client` is inside a trip's client scope.
+///
+/// Shared by `filter_rows_for_trip`, trip-detail aggregation, baseline
+/// snapshots, and the idle-trip worker so every path agrees: `None` and
+/// `Some(empty)` both mean "all clients", and matching is case-insensitive.
+pub fn client_in_trip_scope(client: &str, clients: Option<&[String]>) -> bool {
+    match clients {
+        None => true,
+        Some(list) if list.is_empty() => true,
+        Some(list) => list.iter().any(|c| c.eq_ignore_ascii_case(client)),
+    }
+}
+
+/// True when `row` falls inside the trip's window, using the effective
+/// timestamp fallback (`adapter::effective_timestamp_ms`) so rows with
+/// `timestamp == 0` are placed by their `date` instead of being dropped.
+pub fn row_in_trip_window(
+    row: &UnifiedRowDTO,
+    started_at_ms: i64,
+    ended_at_ms: Option<i64>,
+) -> bool {
+    let ts = crate::adapter::effective_timestamp_ms(row);
+    if ts < started_at_ms {
+        return false;
+    }
+    if let Some(end) = ended_at_ms {
+        if ts > end {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `row` belongs to the trip (client scope + effective timestamp
+/// window). Shared by detail aggregation, baseline snapshots, and the idle
+/// worker.
+pub fn row_matches_trip(row: &UnifiedRowDTO, trip: &TripConfig) -> bool {
+    client_in_trip_scope(&row.client, trip.clients.as_deref())
+        && row_in_trip_window(row, trip.started_at_ms, trip.ended_at_ms)
+}
+
 /// Filter snapshot rows to those belonging to the trip.
 ///
 /// - client allow-list: if `trip.clients` is Some(non-empty), only rows whose
-///   `client` (case-insensitive) is in the list are kept.
+///   `client` (case-insensitive) is in the list are kept; `Some(empty)` and
+///   `None` keep all clients.
 /// - time window: rows carry unix-millis `timestamp` (tokscale
 ///   `UnifiedMessage.timestamp` / `ParsedMessage.timestamp` are millis —
-///   see `DateTime::from_timestamp_millis` in tokscale-core `lib.rs`).
-///   Rows with `timestamp < started_at_ms` are dropped; when
-///   `ended_at_ms` is set, rows with `timestamp > ended_at_ms` are dropped.
+///   see `DateTime::from_timestamp_millis` in tokscale-core `lib.rs`), with a
+///   date-midnight fallback when the timestamp is 0.
 pub fn filter_rows_for_trip(rows: &[UnifiedRowDTO], trip: &TripConfig) -> Vec<UnifiedRowDTO> {
     rows.iter()
-        .filter(|r| {
-            if let Some(ref allow) = trip.clients {
-                if !allow.is_empty()
-                    && !allow.iter().any(|c| c.eq_ignore_ascii_case(&r.client))
-                {
-                    return false;
-                }
-            }
-            if r.timestamp < trip.started_at_ms {
-                return false;
-            }
-            if let Some(end) = trip.ended_at_ms {
-                if r.timestamp > end {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|r| row_matches_trip(r, trip))
         .cloned()
         .collect()
 }
@@ -328,8 +352,10 @@ pub fn reconcile_on_startup(store: &mut TripStoreFile, now_ms: i64) -> bool {
     // whether it changed anything so the caller persists the healed store.
     {
         let before = store.trips.len();
+        let before_active_id = store.active_trip_id.clone();
         let sanitized = sanitize_store(store.clone());
         if sanitized.trips.len() != before
+            || sanitized.active_trip_id != before_active_id
             || sanitized.trips.iter().any(|t| {
                 store
                     .trips
@@ -446,7 +472,73 @@ mod tests {
             reasoning: 0,
             cost: 0.0,
             message_count: 1,
+            is_recovery_floor: false,
+            is_undated_balance: false,
         }
+    }
+
+    #[test]
+    fn client_scope_matching_is_case_insensitive_and_empty_means_all() {
+        assert!(client_in_trip_scope("claude", None));
+        assert!(client_in_trip_scope("claude", Some(&[])));
+        assert!(client_in_trip_scope(
+            "Claude",
+            Some(&["claude".to_string()])
+        ));
+        assert!(client_in_trip_scope(
+            "claude",
+            Some(&["CLAUDE".to_string()])
+        ));
+        assert!(!client_in_trip_scope(
+            "codex",
+            Some(&["claude".to_string()])
+        ));
+
+        // Trips with Some(empty) include all clients in filter_rows_for_trip.
+        let trip = TripConfig {
+            clients: Some(vec![]),
+            started_at_ms: 0,
+            ..active_trip("t", "manual", 0, None)
+        };
+        let rows = vec![row("claude", 1500), row("codex", 1500)];
+        assert_eq!(filter_rows_for_trip(&rows, &trip).len(), 2);
+    }
+
+    #[test]
+    fn filter_uses_effective_timestamp_fallback_for_zero_timestamps() {
+        let zero_ts = row("claude", 0);
+        let eff = crate::adapter::effective_timestamp_ms(&zero_ts);
+        assert!(eff > 0, "date fallback should yield local midnight millis");
+        let rows = vec![zero_ts.clone(), row("claude", 500)];
+        let inside = TripConfig {
+            started_at_ms: eff.saturating_sub(1),
+            ended_at_ms: Some(eff.saturating_add(1)),
+            ..active_trip("inside", "manual", 0, None)
+        };
+        let out = filter_rows_for_trip(&rows, &inside);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].timestamp, 0);
+
+        let before = TripConfig {
+            started_at_ms: 0,
+            ended_at_ms: Some(eff.saturating_sub(1)),
+            ..active_trip("before", "manual", 0, None)
+        };
+        // The 500ms row is before the fallback midnight and included; the
+        // zero-timestamp row is not.
+        let out = filter_rows_for_trip(&rows, &before);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].timestamp, 500);
+    }
+
+    #[test]
+    fn reconcile_reports_clearing_empty_active_id_as_changed() {
+        let mut store = TripStoreFile {
+            trips: vec![],
+            active_trip_id: Some(String::new()),
+        };
+        assert!(reconcile_on_startup(&mut store, 5000));
+        assert_eq!(store.active_trip_id, None);
     }
 
     #[test]

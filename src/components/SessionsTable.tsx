@@ -1,5 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from "react";
-import { createPortal } from "react-dom";
+import { useDeferredValue, useEffect, useMemo, useState } from "react";
 import { MotionConfig, motion } from "motion/react";
 import { formatDistanceToNow } from "date-fns";
 import {
@@ -16,7 +15,7 @@ import type { SessionRowDTO } from "../lib/tauri";
 import { cn } from "../lib/cn";
 import ExpandableModal from "./ExpandableModal";
 import { getClientVisual } from "../lib/client-color";
-import { fmtCostPrecise, fmtDurationMs, fmtPct, fmtTokens } from "../lib/format";
+import { fmtCostPrecise, fmtDurationMs, fmtInt, fmtPct, fmtTokens } from "../lib/format";
 
 function fmtTs(ms: number): string {
   // Backend timestamp is unix MILLIS (tokscale UnifiedMessage). Do not *1000.
@@ -262,10 +261,12 @@ export default function SessionsTable({
   const [selected, setSelected] = useState<string | null>(null);
   const [copied, setCopied] = useState<string | null>(null);
 
-  // Reset to first page whenever the result set definition changes.
+  // Reset to first page only when the result-set DEFINITION changes (query,
+  // filters, sort, page size) — never on a background `rows` identity refresh.
+  // The clamp effect below keeps the stored page in range if data shrinks.
   useEffect(() => {
     setPage(0);
-  }, [rows, query, clientFilter, recency, sort, pageSize]);
+  }, [query, clientFilter, recency, sort, pageSize]);
   // Collapse the inspector only when its row actually disappears from the
   // result set (e.g. date-range change). A blind null on every `rows`
   // identity change wiped the open inspector on each background refetch.
@@ -287,37 +288,63 @@ export default function SessionsTable({
     return () => window.removeEventListener("keydown", onKey);
   }, [selected]);
 
+  // Recency windows advance with real time; tick while a bounded recency
+  // filter is active so the cutoff can never freeze for the whole session.
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    if (recency === "all") return;
+    setNowMs(Date.now());
+    const t = window.setInterval(() => setNowMs(Date.now()), 30_000);
+    return () => window.clearInterval(t);
+  }, [recency]);
+
+  // Defer the search term so each keystroke doesn't synchronously filter/sort
+  // thousands of rows; clear/reset actions still see the immediate input.
+  const deferredQuery = useDeferredValue(query);
+
   const clientCounts = useMemo(() => {
     const m = new Map<string, number>();
     for (const r of rows ?? []) m.set(r.client, (m.get(r.client) ?? 0) + 1);
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   }, [rows]);
 
+  // Precompute the lowercase search haystack once per `rows` change instead
+  // of rebuilding/lowercasing it inside every filter keystroke.
+  const haystacks = useMemo(() => {
+    const map = new Map<SessionRowDTO, string>();
+    for (const r of rows ?? []) {
+      map.set(
+        r,
+        [
+          r.session_title ?? "",
+          r.session_id,
+          r.client,
+          r.model,
+          (r.models ?? []).join(" "),
+          r.workspace_label ?? "",
+          r.workspace_key ?? "",
+          r.agent ?? "",
+        ]
+          .join(" ")
+          .toLowerCase(),
+      );
+    }
+    return map;
+  }, [rows]);
+
   const filtered = useMemo(() => {
     const list = rows ?? [];
-    const now = Date.now();
     const rec = RECENCY_OPTIONS.find((o) => o.id === recency);
-    const cutoff = rec?.ms != null ? now - rec.ms : null;
-    const q = query.trim().toLowerCase();
+    const cutoff = rec?.ms != null ? nowMs - rec.ms : null;
+    const q = deferredQuery.trim().toLowerCase();
     return list.filter((r) => {
       if (clientFilter !== "All" && r.client !== clientFilter) return false;
       if (cutoff != null && r.last_seen < cutoff) return false;
       if (!q) return true;
-      const hay = [
-        r.session_title ?? "",
-        r.session_id,
-        r.client,
-        r.model,
-        (r.models ?? []).join(" "),
-        r.workspace_label ?? "",
-        r.workspace_key ?? "",
-        r.agent ?? "",
-      ]
-        .join(" ")
-        .toLowerCase();
-      return hay.includes(q);
+      const hay = haystacks.get(r);
+      return hay ? hay.includes(q) : false;
     });
-  }, [rows, query, clientFilter, recency]);
+  }, [rows, haystacks, deferredQuery, clientFilter, recency, nowMs]);
 
   const sorted = useMemo(() => {
     const arr = [...filtered];
@@ -395,7 +422,15 @@ export default function SessionsTable({
   const rangeStart = sorted.length === 0 ? 0 : safePage * pageSize + 1;
   const rangeEnd = Math.min(sorted.length, safePage * pageSize + pageSize);
 
-  if (loading && !rows) {
+  // ONE modal instance at the table root, driven by the selected row key.
+  // Rows used to mount an ExpandableModal + portal each; now only the open
+  // inspector exists in the tree and it always reads the freshest row data.
+  const selectedRow = useMemo(() => {
+    if (!selected) return null;
+    return (rows ?? []).find((r) => `${r.client}:${r.session_id}` === selected) ?? null;
+  }, [rows, selected]);
+
+  if (loading && (!rows || rows.length === 0)) {
     return (
       <div className="rounded-3xl bg-white shadow-[0_1px_2px_rgba(16,24,40,0.04),0_8px_24px_-12px_rgba(16,24,40,0.12)] ring-1 ring-slate-900/[0.06]">
         <div
@@ -592,10 +627,12 @@ export default function SessionsTable({
           </div>
         </div>
 
-        {/* Table — quiet dense rows; boldness lives in toolbar + inspector */}
-        <div className="overflow-x-auto">
+        {/* Table — quiet dense rows; boldness lives in toolbar + inspector.
+            Bounded scroll container so the sticky header works for BOTH the
+            vertical scroll and horizontal overflow on narrow widths. */}
+        <div className="max-h-[min(70vh,720px)] overflow-auto overscroll-contain">
           <table className="w-full text-left text-sm">
-            <thead className="sticky top-0 z-10 bg-white/90 backdrop-blur-md">
+            <thead className="sticky top-0 z-10 bg-white/95 shadow-[0_1px_0_rgba(15,23,42,0.06)] backdrop-blur-md">
               <tr className="border-b border-slate-900/[0.06]">
                 <th
                   scope="col"
@@ -686,9 +723,9 @@ export default function SessionsTable({
                 const copyTag = `id:${key}`;
                 const copiedNow = copied === copyTag;
                 return (
-                  <Fragment key={key}>
-                    <tr
-                      onClick={() => setSelected(expanded ? null : key)}
+                  <tr
+                    key={key}
+                    onClick={() => setSelected(expanded ? null : key)}
                       className={cn(
                         "cursor-pointer transition-colors duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none hover:bg-slate-50",
                         expanded && "bg-blue-50/50",
@@ -839,11 +876,11 @@ export default function SessionsTable({
                       </td>
                       {/* Messages */}
                       <td className="tnum whitespace-nowrap px-4 py-2.5 text-right align-top font-mono text-slate-500">
-                        {r.messages.toLocaleString()}
+                        {fmtInt(r.messages)}
                       </td>
                       {/* Tokens */}
                       <td className="tnum min-w-20 whitespace-nowrap px-4 py-2.5 text-right align-top font-mono font-semibold text-slate-900">
-                        <span title={r.tokens.toLocaleString()}>{fmtTokens(r.tokens)}</span>
+                        <span title={fmtInt(r.tokens)}>{fmtTokens(r.tokens)}</span>
                       </td>
                       {/* Cost */}
                       <td className="tnum min-w-20 whitespace-nowrap px-4 py-2.5 text-right align-top font-mono font-semibold text-blue-600">
@@ -858,182 +895,6 @@ export default function SessionsTable({
                         </span>
                       </td>
                     </tr>
-
-                    {/* Detail inspector — pops out as a modal card
-                        (expandable-card pattern), never an inline
-                        dropdown, so the grid never jumps. Portalled to
-                        the body to keep table DOM valid. */}
-                    {createPortal(
-                      <ExpandableModal
-                        open={expanded}
-                        onClose={() => setSelected(null)}
-                        label={`Session details for ${title ?? r.session_id}`}
-                        wide
-                      >
-                        <div className="p-5 sm:p-6">
-                          <div className="rounded-2xl bg-white">
-                              <div className="rounded-[calc(1rem-0.25rem)] bg-white px-3.5 py-3.5 sm:px-4">
-                                <p className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-slate-900/[0.08] bg-slate-50 px-2.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
-                                  <span aria-hidden="true" className="h-1 w-1 rounded-full bg-blue-600" />
-                                  Telemetry diagnostics
-                                </p>
-                                <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.15fr_1fr_1.2fr]">
-                                  <motion.div
-                                    initial={{ opacity: 0, y: 12 }}
-                                    animate={{ opacity: 1, y: 0 }}
-                                    transition={{ type: "spring", stiffness: 380, damping: 34, delay: 0.04 }}
-                                    className="min-w-0"
-                                  >
-                                    <div className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
-                                      Identity
-                                    </div>
-                                    {title && (
-                                      <div className="mt-1.5 break-words text-sm font-semibold text-slate-900">
-                                        {title}
-                                      </div>
-                                    )}
-                                    <div className="mt-1.5 flex items-center gap-1.5">
-                                      <code className="tnum min-w-0 flex-1 break-all rounded-lg border border-slate-900/[0.08] bg-slate-50 px-2 py-1.5 font-mono text-[11px] text-slate-700">
-                                        {r.session_id}
-                                      </code>
-                                      <button
-                                        type="button"
-                                        onClick={(e) => {
-                                          e.stopPropagation();
-                                          void copyText(r.session_id, copyTag);
-                                        }}
-                                        className={cn(
-                                          "group/copybtn shrink-0 rounded-full border border-slate-200 bg-white p-2 text-ink-3 shadow-sm hover:border-slate-300 hover:text-slate-700",
-                                          CONTROL_EASE,
-                                          MAGNETIC_PRESS,
-                                          FOCUS_RING,
-                                        )}
-                                        title="Copy session ID"
-                                        aria-label="Copy full session ID"
-                                      >
-                                        {copiedNow ? (
-                                          <Check size={13} className="text-blue-600" />
-                                        ) : (
-                                          <Copy
-                                            size={13}
-                                            className="transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none group-hover/copybtn:translate-x-px group-hover/copybtn:-translate-y-px group-hover/copybtn:scale-105"
-                                          />
-                                        )}
-                                      </button>
-                                    </div>
-                                    <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                                      <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-900/[0.08] bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
-                                        <span className={cn("h-1.5 w-1.5 rounded-full", v.dot)} />
-                                        {v.label}
-                                      </span>
-                                      {!!r.agent && (
-                                        <span className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
-                                          {r.agent}
-                                        </span>
-                                      )}
-                                    </div>
-                                    {!!r.workspace_key && (
-                                      <div className="mt-2 flex items-center gap-1.5">
-                                        <code className="min-w-0 flex-1 break-all rounded-lg border border-slate-900/[0.08] bg-slate-50 px-2 py-1.5 font-mono text-[11px] text-slate-500">
-                                          {r.workspace_key}
-                                        </code>
-                                        <button
-                                          type="button"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            void copyText(r.workspace_key ?? "", `ws:${key}`);
-                                          }}
-                                          className={cn(
-                                            "group/copybtn shrink-0 rounded-full border border-slate-200 bg-white p-2 text-ink-3 shadow-sm hover:border-slate-300 hover:text-slate-700",
-                                            CONTROL_EASE,
-                                            MAGNETIC_PRESS,
-                                            FOCUS_RING,
-                                          )}
-                                          title="Copy workspace path"
-                                          aria-label="Copy workspace path"
-                                        >
-                                          {copied === `ws:${key}` ? (
-                                            <Check size={13} className="text-blue-600" />
-                                          ) : (
-                                            <Copy
-                                              size={13}
-                                              className="transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none group-hover/copybtn:translate-x-px group-hover/copybtn:-translate-y-px group-hover/copybtn:scale-105"
-                                            />
-                                          )}
-                                        </button>
-                                      </div>
-                                    )}
-                                  </motion.div>
-                                  <motion.div
-                                    initial={{ opacity: 0, y: 12 }}
-                                    animate={{ opacity: 1, y: 0 }}
-                                    transition={{ type: "spring", stiffness: 380, damping: 34, delay: 0.09 }}
-                                    className="min-w-0"
-                                  >
-                                    <div className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
-                                      Time window
-                                    </div>
-                                    <div className="mt-1.5 space-y-1 text-[11px]">
-                                      <div className="flex items-baseline justify-between gap-2">
-                                        <span className="shrink-0 text-ink-3">Started</span>
-                                        <span className="tnum min-w-0 truncate font-mono text-slate-700">
-                                          {fmtFull(r.first_seen)}
-                                        </span>
-                                      </div>
-                                      <div className="flex items-baseline justify-between gap-2">
-                                        <span className="shrink-0 text-ink-3">Last active</span>
-                                        <span className="tnum min-w-0 truncate font-mono text-slate-700">
-                                          {fmtFull(r.last_seen)}
-                                        </span>
-                                      </div>
-                                    </div>
-                                    <div className="mt-2 text-xs text-slate-500">
-                                      Active span{" "}
-                                      <span className="tnum rounded bg-slate-100 px-1.5 py-px font-mono text-[11px] text-slate-700">
-                                        {fmtDurationMs(r.last_seen - r.first_seen)}
-                                      </span>
-                                    </div>
-                                    <div className="tnum mt-1 font-mono text-[11px] text-slate-500">
-                                      {r.messages.toLocaleString()} messages
-                                    </div>
-                                    <div className="mt-1 text-[11px] text-ink-3">
-                                      {fmtRelative(r.last_seen)}
-                                    </div>
-                                    <div className="mt-3 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
-                                      Models ({(r.models ?? [r.model]).length})
-                                    </div>
-                                    <div className="mt-1.5 flex flex-wrap gap-1">
-                                      {(r.models && r.models.length > 0 ? r.models : [r.model]).map(
-                                        (m) => (
-                                          <span
-                                            key={m}
-                                            className="break-words rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600"
-                                          >
-                                            {m}
-                                          </span>
-                                        ),
-                                      )}
-                                    </div>
-                                  </motion.div>
-                                  <motion.div
-                                    initial={{ opacity: 0, y: 12 }}
-                                    animate={{ opacity: 1, y: 0 }}
-                                    transition={{ type: "spring", stiffness: 380, damping: 34, delay: 0.14 }}
-                                    className="min-w-0"
-                                  >
-                                    <div className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
-                                      Token breakdown
-                                    </div>
-                                    <TokenBreakdown row={r} />
-                                  </motion.div>
-                                </div>
-                              </div>
-                          </div>
-                        </div>
-                      </ExpandableModal>,
-                      document.body,
-                    )}
-                  </Fragment>
                 );
               })}
             </tbody>
@@ -1132,7 +993,197 @@ export default function SessionsTable({
           </div>
         )}
       </div>
+
+      {/* Single inspector instance for the whole table. */}
+      {selectedRow && (
+        <ExpandableModal
+          open
+          onClose={() => setSelected(null)}
+          label={`Session details for ${
+            selectedRow.session_title?.trim() || selectedRow.session_id
+          }`}
+          wide
+        >
+          <SessionInspector row={selectedRow} copied={copied} onCopy={copyText} />
+        </ExpandableModal>
+      )}
     </MotionConfig>
+  );
+}
+
+function SessionInspector({
+  row: r,
+  copied,
+  onCopy,
+}: {
+  row: SessionRowDTO;
+  copied: string | null;
+  onCopy: (text: string, tag: string) => void;
+}) {
+  const key = `${r.client}:${r.session_id}`;
+  const title = r.session_title?.trim() ? r.session_title.trim() : null;
+  const v = getClientVisual(r.client);
+  const copyTag = `id:${key}`;
+  const copiedNow = copied === copyTag;
+  return (
+    <div className="p-5 sm:p-6">
+      <div className="rounded-2xl bg-white">
+        <div className="rounded-[calc(1rem-0.25rem)] bg-white px-3.5 py-3.5 sm:px-4">
+          <p className="mb-3 inline-flex items-center gap-1.5 rounded-full border border-slate-900/[0.08] bg-slate-50 px-2.5 py-0.5 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
+            <span aria-hidden="true" className="h-1 w-1 rounded-full bg-blue-600" />
+            Telemetry diagnostics
+          </p>
+          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[1.15fr_1fr_1.2fr]">
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ type: "spring", stiffness: 380, damping: 34, delay: 0.04 }}
+              className="min-w-0"
+            >
+              <div className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
+                Identity
+              </div>
+              {title && (
+                <div className="mt-1.5 break-words text-sm font-semibold text-slate-900">
+                  {title}
+                </div>
+              )}
+              <div className="mt-1.5 flex items-center gap-1.5">
+                <code className="tnum min-w-0 flex-1 break-all rounded-lg border border-slate-900/[0.08] bg-slate-50 px-2 py-1.5 font-mono text-[11px] text-slate-700">
+                  {r.session_id}
+                </code>
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onCopy(r.session_id, copyTag);
+                  }}
+                  className={cn(
+                    "group/copybtn shrink-0 rounded-full border border-slate-200 bg-white p-2 text-ink-3 shadow-sm hover:border-slate-300 hover:text-slate-700",
+                    CONTROL_EASE,
+                    MAGNETIC_PRESS,
+                    FOCUS_RING,
+                  )}
+                  title="Copy session ID"
+                  aria-label="Copy full session ID"
+                >
+                  {copiedNow ? (
+                    <Check size={13} className="text-blue-600" />
+                  ) : (
+                    <Copy
+                      size={13}
+                      className="transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none group-hover/copybtn:translate-x-px group-hover/copybtn:-translate-y-px group-hover/copybtn:scale-105"
+                    />
+                  )}
+                </button>
+              </div>
+              <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-slate-900/[0.08] bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                  <span className={cn("h-1.5 w-1.5 rounded-full", v.dot)} />
+                  {v.label}
+                </span>
+                {!!r.agent && (
+                  <span className="rounded border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[11px] font-medium text-blue-700">
+                    {r.agent}
+                  </span>
+                )}
+              </div>
+              {!!r.workspace_key && (
+                <div className="mt-2 flex items-center gap-1.5">
+                  <code className="min-w-0 flex-1 break-all rounded-lg border border-slate-900/[0.08] bg-slate-50 px-2 py-1.5 font-mono text-[11px] text-slate-500">
+                    {r.workspace_key}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCopy(r.workspace_key ?? "", `ws:${key}`);
+                    }}
+                    className={cn(
+                      "group/copybtn shrink-0 rounded-full border border-slate-200 bg-white p-2 text-ink-3 shadow-sm hover:border-slate-300 hover:text-slate-700",
+                      CONTROL_EASE,
+                      MAGNETIC_PRESS,
+                      FOCUS_RING,
+                    )}
+                    title="Copy workspace path"
+                    aria-label="Copy workspace path"
+                  >
+                    {copied === `ws:${key}` ? (
+                      <Check size={13} className="text-blue-600" />
+                    ) : (
+                      <Copy
+                        size={13}
+                        className="transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none group-hover/copybtn:translate-x-px group-hover/copybtn:-translate-y-px group-hover/copybtn:scale-105"
+                      />
+                    )}
+                  </button>
+                </div>
+              )}
+            </motion.div>
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ type: "spring", stiffness: 380, damping: 34, delay: 0.09 }}
+              className="min-w-0"
+            >
+              <div className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
+                Time window
+              </div>
+              <div className="mt-1.5 space-y-1 text-[11px]">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="shrink-0 text-ink-3">Started</span>
+                  <span className="tnum min-w-0 truncate font-mono text-slate-700">
+                    {fmtFull(r.first_seen)}
+                  </span>
+                </div>
+                <div className="flex items-baseline justify-between gap-2">
+                  <span className="shrink-0 text-ink-3">Last active</span>
+                  <span className="tnum min-w-0 truncate font-mono text-slate-700">
+                    {fmtFull(r.last_seen)}
+                  </span>
+                </div>
+              </div>
+              <div className="mt-2 text-xs text-slate-500">
+                Active span{" "}
+                <span className="tnum rounded bg-slate-100 px-1.5 py-px font-mono text-[11px] text-slate-700">
+                  {fmtDurationMs(r.last_seen - r.first_seen)}
+                </span>
+              </div>
+              <div className="tnum mt-1 font-mono text-[11px] text-slate-500">
+                {fmtInt(r.messages)} messages
+              </div>
+              <div className="mt-1 text-[11px] text-ink-3">
+                {fmtRelative(r.last_seen)}
+              </div>
+              <div className="mt-3 font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
+                Models ({(r.models ?? [r.model]).length})
+              </div>
+              <div className="mt-1.5 flex flex-wrap gap-1">
+                {(r.models && r.models.length > 0 ? r.models : [r.model]).map((m) => (
+                  <span
+                    key={m}
+                    className="break-words rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-600"
+                  >
+                    {m}
+                  </span>
+                ))}
+              </div>
+            </motion.div>
+            <motion.div
+              initial={{ opacity: 0, y: 12 }}
+              animate={{ opacity: 1, y: 0 }}
+              transition={{ type: "spring", stiffness: 380, damping: 34, delay: 0.14 }}
+              className="min-w-0"
+            >
+              <div className="font-mono text-[10px] font-medium uppercase tracking-[0.18em] text-ink-3">
+                Token breakdown
+              </div>
+              <TokenBreakdown row={r} />
+            </motion.div>
+          </div>
+        </div>
+      </div>
+    </div>
   );
 }
 

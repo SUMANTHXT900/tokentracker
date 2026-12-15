@@ -33,8 +33,8 @@ export const ASPECTS: Record<AspectId, AspectDef> = {
     platform: "Instagram Post · X Square",
     w: 540,
     h: 540,
-    outW: 1620,
-    outH: 1620,
+    outW: 1080,
+    outH: 1080,
     maxBuckets: 45,
   },
   "9:16": {
@@ -44,8 +44,8 @@ export const ASPECTS: Record<AspectId, AspectDef> = {
     platform: "Instagram Story · Reel Cover",
     w: 420,
     h: 746,
-    outW: 1260,
-    outH: 2238,
+    outW: 840,
+    outH: 1492,
     maxBuckets: 40,
   },
   "16:9": {
@@ -55,8 +55,8 @@ export const ASPECTS: Record<AspectId, AspectDef> = {
     platform: "X · LinkedIn · Desktop Flex",
     w: 680,
     h: 382,
-    outW: 2040,
-    outH: 1146,
+    outW: 1360,
+    outH: 764,
     maxBuckets: 64,
   },
 };

@@ -6,6 +6,15 @@ function safeNum(n: number): number {
   return n;
 }
 
+/** Cached Intl formatters — constructing these per call is measurably hot in lists/cards. */
+const costFormatter = new Intl.NumberFormat(undefined, {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+const intFormatter = new Intl.NumberFormat(undefined, {
+  maximumFractionDigits: 0,
+});
+
 /** e.g. 5.86B, 12.40M, 3.2k, 999 — rounds then re-tiers so 999950 never prints as "1000.0k". */
 export function fmtTokens(n: number): string {
   const v = safeNum(n);
@@ -29,7 +38,7 @@ export function splitTokens(n: number): { num: string; unit: "" | "k" | "M" | "B
 /** e.g. $1,234.56 or $97.79 */
 export function fmtCost(n: number): string {
   if (typeof n !== "number" || !Number.isFinite(n)) return "$0.00";
-  return `$${n.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  return `$${costFormatter.format(n)}`;
 }
 
 /** High-precision cost for session/message rows: $0.0042 when < $0.10, else $1.24 */
@@ -49,6 +58,26 @@ export function splitCost(n: number): { num: string; unit: "" } {
 export function fmtPct(frac: number): string {
   if (typeof frac !== "number" || !Number.isFinite(frac)) return "0.0%";
   return `${(frac * 100).toFixed(1)}%`;
+}
+
+/** Integer with grouping, using the cached formatter (e.g. 1,234). */
+export function fmtInt(n: number): string {
+  if (typeof n !== "number" || !Number.isFinite(n)) return "0";
+  return intFormatter.format(n);
+}
+
+/**
+ * Shared "active day" predicate: a day counts when it recorded tokens or cost.
+ * Used consistently by KpiCards, Heatmap and share-card derivations so the
+ * denominator in one surface can never disagree with another.
+ */
+export function isActiveDay(
+  d: { tokens?: number | null; cost?: number | null } | null | undefined,
+): boolean {
+  if (!d) return false;
+  const tokens = typeof d.tokens === "number" && Number.isFinite(d.tokens) ? d.tokens : 0;
+  const cost = typeof d.cost === "number" && Number.isFinite(d.cost) ? d.cost : 0;
+  return tokens > 0 || cost > 0;
 }
 
 /** Format duration in ms into e.g. "24m", "2h 14m", "<1m" */

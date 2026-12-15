@@ -1,6 +1,6 @@
 [package]
 name = "tokentracker"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 description = "tokentracker — local token usage tracker (Tauri 2 backend)"
 authors = ["tokentracker"]
@@ -12,14 +12,11 @@ rust-version = "1.77"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-# NOTE: In Tauri 2, notification/dialog/fs/updater are separate plugins
-# (dependencies below). `tauri` itself only exposes `tray-icon` here;
-# requesting the old Tauri v1 feature names on `tauri` breaks `cargo check`.
-tauri = { version = "2", features = ["tray-icon"] }
+# NOTE: In Tauri 2, notification/process/updater are separate plugins
+# (dependencies below). The app has no tray icon, dialog, or fs plugin usage.
+tauri = { version = "2" }
 tauri-plugin-updater = "2"
-tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
-tauri-plugin-fs = "2"
 tauri-plugin-process = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "process", "signal", "io-util"] }
 dirs = "5"

@@ -5,6 +5,7 @@
   "windows": ["main"],
   "permissions": [
     "core:default",
+    "core:window:allow-show",
     "core:window:allow-minimize",
     "core:window:allow-maximize",
     "core:window:allow-unmaximize",
@@ -13,12 +14,6 @@
     "core:window:allow-is-maximized",
     "core:window:allow-start-dragging",
     "updater:default",
-    "dialog:default",
-    "notification:default",
-    "fs:allow-appdata-read-recursive",
-    "fs:allow-appdata-write-recursive",
-    "fs:allow-appconfig-read-recursive",
-    "fs:allow-appconfig-write-recursive",
     "process:allow-restart"
   ]
 }

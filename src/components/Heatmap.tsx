@@ -1,10 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { endOfWeek, startOfWeek } from "date-fns";
 import { CalendarDots } from "@phosphor-icons/react";
 import { useStore } from "../store";
 import type { DailyDTO } from "../lib/tauri";
-import { fmtCost, fmtTokens } from "../lib/format";
+import { fmtCost, fmtInt, fmtTokens, isActiveDay } from "../lib/format";
 import { cn } from "../lib/cn";
 
 const MONTHS = [
@@ -15,6 +15,8 @@ const MONTHS = [
 const DOW_RAIL = ["Mon", "", "Wed", "", "Fri", "", ""];
 
 const EASE: [number, number, number, number] = [0.32, 0.72, 0, 1];
+
+const EMPTY_DAYS: DailyDTO[] = [];
 
 type Scale = "tokens" | "cost";
 type Quick = "all" | "90d" | "30d" | "7d";
@@ -53,10 +55,49 @@ function Rule() {
   return <span aria-hidden className="h-3 w-px shrink-0 bg-[#E4E1E8]" />;
 }
 
+/** Local day key that advances at local midnight (and on wake/focus) so an
+ *  app left open overnight never keeps yesterday's grid. */
+function useTodayIso(): string {
+  const [today, setToday] = useState(() => isoDate(new Date()));
+  useEffect(() => {
+    let timer = 0;
+    const refresh = () =>
+      setToday((prev) => {
+        const cur = isoDate(new Date());
+        return prev === cur ? prev : cur;
+      });
+    const schedule = () => {
+      const now = new Date();
+      const next = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        0,
+        50,
+      );
+      timer = window.setTimeout(() => {
+        refresh();
+        schedule();
+      }, Math.max(1000, next.getTime() - now.getTime()));
+    };
+    schedule();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+  return today;
+}
+
 /** rAF count-up from the previously displayed value (never flashes from 0
  *  on refetch), instant when the user prefers reduced motion. */
 function useCountUp(target: number, duration = 900): number {
-  const reduceMotion = useReducedMotion();
+  const reduceMotion = useReducedMotion() ?? false;
   const safeTarget = typeof target === "number" && Number.isFinite(target) ? target : 0;
   const [value, setValue] = useState(() => (reduceMotion ? safeTarget : 0));
   const shownRef = useRef<number | null>(null);
@@ -91,6 +132,24 @@ function useCountUp(target: number, duration = 900): number {
   return value;
 }
 
+/** Leaf-only count-up: animation ticks re-render this span, never the grid. */
+const CountUpValue = memo(function CountUpValue({
+  value,
+  suffix = "",
+}: {
+  value: number;
+  suffix?: string;
+}) {
+  const reduceMotion = useReducedMotion() ?? false;
+  const animated = useCountUp(value);
+  return (
+    <>
+      {Math.round(reduceMotion ? value : animated)}
+      {suffix}
+    </>
+  );
+});
+
 /** Monday 00:00 of the week containing `date` — local and DST-safe. */
 function mondayOf(date: Date): Date {
   const d = new Date(date);
@@ -109,24 +168,58 @@ function parseIsoDay(s: string): Date | null {
   return out;
 }
 
+function heatColor(t: number): string {
+  return t < 0
+    ? "bg-transparent"
+    : t <= 0
+      ? "bg-[#D8D3E0] ring-1 ring-inset ring-[#C8C2D2]/70 hover:bg-[#CDC7D8]"
+      : t < 0.25
+        ? "bg-[#0070eb]/55 hover:bg-[#0070eb]/65"
+        : t < 0.5
+          ? "bg-[#0070eb]/70 hover:bg-[#0070eb]/80"
+          : t < 0.75
+            ? "bg-[#0070eb]/85 hover:bg-[#0058bc]"
+            : "bg-[#0058bc] hover:bg-[#004a9e]";
+}
+
+const GRID_STATE_CLASS =
+  "cursor-pointer transition-[transform,box-shadow] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] hover:z-10 hover:scale-[1.12] hover:ring-1 hover:ring-inset hover:ring-[#0058bc]/60 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#0058bc] motion-reduce:hover:scale-100";
+
 /** Strip-chart recorder of coding cadence. Click a day to filter (sets since/until).
- * `days` is the date-scoped series driving every readout; `contextDays` (when
- * provided) is the unfiltered-by-date series driving grid geometry + `max`. */
+ * `days` is the date-scoped series driving every cell value, intensity scale,
+ * readout and stat; `contextDays` (when provided) is used ONLY to extend the
+ * grid's date geometry so a single-day scope keeps every other day clickable. */
 export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; contextDays?: DailyDTO[] }) {
-  const { setRange, setHeatmapDay, heatmapDay, since, until } = useStore();
-  const [hovered, setHovered] = useState<Cell | null>(null);
+  // Fine-grained selectors: only re-render when a field this card actually
+  // uses changes (not on page/filter/chart switches elsewhere in the store).
+  const setRange = useStore((s) => s.setRange);
+  const setHeatmapDay = useStore((s) => s.setHeatmapDay);
+  const heatmapDay = useStore((s) => s.heatmapDay);
+  const since = useStore((s) => s.since);
+  const until = useStore((s) => s.until);
+
+  // Hover stores only the date string; the cell is derived from the current
+  // `weeks` so a data refresh never leaves a stale object in the readout.
+  const [hoveredDate, setHoveredDate] = useState<string | null>(null);
   const [scale, setScale] = useState<Scale>("tokens");
   const [gridW, setGridW] = useState(0);
   const gridRef = useRef<HTMLDivElement>(null);
   const reduceMotion = useReducedMotion() ?? false;
+  const todayIso = useTodayIso();
 
-  const totalCost = days.reduce((a, d) => a + d.cost, 0);
+  const safeDays = Array.isArray(days) ? days : EMPTY_DAYS;
+  const safeContext = Array.isArray(contextDays) ? contextDays : undefined;
+  const hasContext = safeContext !== undefined;
+
+  const totalCost = useMemo(
+    () => safeDays.reduce((a, d) => a + (typeof d?.cost === "number" && Number.isFinite(d.cost) ? d.cost : 0), 0),
+    [safeDays],
+  );
   // Free-model usage has no cost — keep the matrix glowing via tokens.
   const effScale: Scale = totalCost === 0 ? "tokens" : scale;
 
   // One clock for every quick window and for the matrix end, so the pills and
   // the grid can never disagree at a day boundary.
-  const todayIso = isoDate(new Date());
   const lastRange = (n: number) => {
     const end = parseIsoDay(todayIso);
     if (!end) return { start: todayIso, end: todayIso };
@@ -159,11 +252,12 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
     }
   }, [heatmapDay, since, until, setHeatmapDay]);
 
-  const hasContext = contextDays !== undefined;
-  const geomDays = hasContext ? (contextDays as DailyDTO[]) : days;
-
   const { weeks, rangeLabel, stats } = useMemo(() => {
-    const valueOf = (d: DailyDTO) => (effScale === "tokens" ? d.tokens : d.cost);
+    const valueOf = (d: DailyDTO | null | undefined): number => {
+      if (!d) return 0;
+      const raw = effScale === "tokens" ? d.tokens : d.cost;
+      return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? raw : 0;
+    };
 
     const today = parseIsoDay(todayIso) ?? new Date();
     today.setHours(0, 0, 0, 0);
@@ -172,8 +266,8 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
     const untilDay = until ? parseIsoDay(until) : null;
 
     // A single-day scope must not collapse the matrix: when a context series
-    // is provided, the grid ignores the date filter and renders the full
-    // context window so every other day stays clickable.
+    // is provided, the grid ignores the date filter and keeps the full context
+    // window so every other day stays clickable.
     const ignoreDateFilter = scopedDay != null && hasContext;
 
     const windowFor = (source: DailyDTO[], ignoreFilter: boolean) => {
@@ -184,14 +278,14 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
 
       let first: Date | null = null;
       for (const d of source) {
-        const parsed = parseIsoDay(d.date);
+        const parsed = parseIsoDay(d?.date ?? "");
         if (parsed && (!first || parsed < first)) first = parsed;
       }
       // An explicit range is the contract: a 90d filter must render 90 days even
       // if the selected client only has activity in the last week. All-time (no
       // since) falls back to the first recorded day so old history doesn't leave
       // a year of empty cells.
-      const anchor = ignoreFilter ? first : (sinceDay ?? first);
+      const anchor = ignoreFilter ? (first ?? sinceDay) : (sinceDay ?? first);
       let start: Date;
       if (anchor) {
         start = mondayOf(anchor);
@@ -216,40 +310,61 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
       return { start, end, startIso, endIso, endMonday, weekCount };
     };
 
-    // Readout window: always the scoped selection (current behavior).
-    const scoped = windowFor(days, false);
-    // Grid geometry: the context window (unfiltered by date); identical to the
-    // scoped window unless a single-day scope is active or no context was given.
-    const grid = ignoreDateFilter ? windowFor(geomDays, true) : windowFor(geomDays, false);
+    // Readout window: always the scoped selection (filtered days + range).
+    const scoped = windowFor(safeDays, false);
+    // Grid geometry: contextDays extends the window ONLY for a single-day
+    // scope; every other scope renders the filtered range geometry.
+    const gridWindow =
+      scopedDay != null && safeContext !== undefined
+        ? windowFor(safeContext, true)
+        : scoped;
 
-    // Intensity is relative to the visible grid window, not data the cap hid.
-    const geomByDate = new Map<string, DailyDTO>();
-    for (const d of geomDays) geomByDate.set(d.date, d);
-    let max = 0.01;
-    for (const d of geomDays) {
-      if (d.date >= grid.startIso && d.date <= grid.endIso) max = Math.max(max, valueOf(d));
+    // Values are strictly the filtered `days` — context/admin series never leak
+    // other clients' usage into cells, the intensity max, or readouts.
+    const filteredByDate = new Map<string, { tokens: number; cost: number; messages: number }>();
+    for (const d of safeDays) {
+      if (!d || typeof d.date !== "string" || !d.date) continue;
+      const tokens = typeof d.tokens === "number" && Number.isFinite(d.tokens) ? d.tokens : 0;
+      const cost = typeof d.cost === "number" && Number.isFinite(d.cost) ? d.cost : 0;
+      const messages = typeof d.messages === "number" && Number.isFinite(d.messages) ? d.messages : 0;
+      const hit = filteredByDate.get(d.date);
+      if (hit) {
+        hit.tokens += tokens;
+        hit.cost += cost;
+        hit.messages += messages;
+      } else {
+        filteredByDate.set(d.date, { tokens, cost, messages });
+      }
     }
 
-    // Cells render context values so days outside the scoped range stay visible
-    // (dimmed by their own intensity, never hidden).
+    // Intensity is relative to the filtered data visible in the grid window.
+    let max = 0.01;
+    for (const d of safeDays) {
+      if (!d || typeof d.date !== "string") continue;
+      if (d.date < gridWindow.startIso || d.date > gridWindow.endIso) continue;
+      max = Math.max(max, valueOf(d));
+    }
+
     const cols: Cell[][] = [];
-    for (let w = 0; w < grid.weekCount; w++) {
+    for (let w = 0; w < gridWindow.weekCount; w++) {
       const col: Cell[] = [];
       for (let d = 0; d < 7; d++) {
-        const dt = new Date(grid.start);
-        dt.setDate(grid.start.getDate() + w * 7 + d);
+        const dt = new Date(gridWindow.start);
+        dt.setDate(gridWindow.start.getDate() + w * 7 + d);
         const key = isoDate(dt);
-        if (key > grid.endIso) {
+        if (key > gridWindow.endIso) {
           col.push({ date: "", future: true, tokens: 0, cost: 0, messages: 0, value: 0, t: -1 });
           continue;
         }
-        const day = geomByDate.get(key);
-        const value = day ? valueOf(day) : 0;
+        const day = filteredByDate.get(key);
+        const tokens = day?.tokens ?? 0;
+        const cost = day?.cost ?? 0;
+        const value = effScale === "tokens" ? tokens : cost;
         col.push({
           date: key,
           future: false,
-          tokens: day?.tokens ?? 0,
-          cost: day?.cost ?? 0,
+          tokens,
+          cost,
           messages: day?.messages ?? 0,
           value,
           t: value <= 0 ? 0 : Math.min(1, value / max),
@@ -258,10 +373,12 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
       cols.push(col);
     }
 
-    // Streak / activity stats describe the scoped selection, not the context.
+    // Streak / activity stats describe the filtered selection, not the context.
     const activeDates = [
       ...new Set(
-        days.filter((d) => d.tokens > 0 || d.cost > 0).map((d) => d.date),
+        safeDays
+          .filter((d) => isActiveDay(d) && typeof d?.date === "string" && d.date)
+          .map((d) => d.date),
       ),
     ].sort();
     let longest = 0;
@@ -273,8 +390,8 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
       prev = ord;
       longest = Math.max(longest, run);
     }
-    const peak = days.reduce<DailyDTO | null>((best, d) => {
-      if (valueOf(d) <= 0) return best;
+    const peak = safeDays.reduce<DailyDTO | null>((best, d) => {
+      if (!d || valueOf(d) <= 0) return best;
       return !best || valueOf(d) > valueOf(best) ? d : best;
     }, null);
 
@@ -290,10 +407,32 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
       rangeLabel,
       stats: { activeDays: activeDates.length, longest, peak },
     };
-  }, [days, geomDays, effScale, since, until, todayIso, scopedDay, hasContext]);
+  }, [safeDays, safeContext, hasContext, effScale, since, until, todayIso, scopedDay]);
 
-  const animatedActive = useCountUp(stats.activeDays);
-  const animatedLongest = useCountUp(stats.longest);
+  const cellByDate = useMemo(() => {
+    const map = new Map<string, Cell>();
+    for (const col of weeks) {
+      for (const cell of col) {
+        if (!cell.future) map.set(cell.date, cell);
+      }
+    }
+    return map;
+  }, [weeks]);
+  const hovered = hoveredDate ? cellByDate.get(hoveredDate) ?? null : null;
+
+  const onHoverDate = useCallback((date: string) => {
+    setHoveredDate(date);
+  }, []);
+  const onLeaveDate = useCallback((date: string) => {
+    setHoveredDate((h) => (h === date ? null : h));
+  }, []);
+  const onSelectDate = useCallback(
+    (date: string) => {
+      setHeatmapDay(date);
+      setRange(date, date);
+    },
+    [setHeatmapDay, setRange],
+  );
 
   // Measure the grid so 7d/30d scopes grow into legible calendar blocks while
   // a full year stays compact. Cells clamp at 38px to avoid giant tiles.
@@ -334,7 +473,7 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
     return flat.length > 0 ? flat[flat.length - 1].date : target;
   }, [weeks, scopedDay, todayIso]);
 
-  const onGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+  const onGridKeyDown = useCallback((e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(e.key)) {
       return;
     }
@@ -358,7 +497,7 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
       e.preventDefault();
       target.focus();
     }
-  };
+  }, []);
 
   // Month headers: label the first column by the month that owns most of its
   // tracked days (a window starting Mon Jun 29 for a Jul 1 dataset reads "Jul",
@@ -401,18 +540,114 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
     return labels;
   }, [weeks, weekCount, cellSize, gridGap]);
 
-  const color = (t: number) =>
-    t < 0
-      ? "bg-transparent"
-      : t <= 0
-        ? "bg-[#D8D3E0] ring-1 ring-inset ring-[#C8C2D2]/70 hover:bg-[#CDC7D8]"
-        : t < 0.25
-          ? "bg-[#0070eb]/55 hover:bg-[#0070eb]/65"
-          : t < 0.5
-            ? "bg-[#0070eb]/70 hover:bg-[#0070eb]/80"
-            : t < 0.75
-              ? "bg-[#0070eb]/85 hover:bg-[#0058bc]"
-              : "bg-[#0058bc] hover:bg-[#004a9e]";
+  // Memoized grid element: hover/readout state changes re-render the card
+  // shell but bail out of reconciling all ~371 cells.
+  const gridElement = useMemo(
+    () => (
+      <div style={{ width: gridWidth, margin: "0 auto" }}>
+        <div
+          role="group"
+          aria-label={`Daily activity, ${rangeLabel}`}
+          onKeyDown={onGridKeyDown}
+          className="grid"
+          style={{
+            gridTemplateColumns: `${railW}px repeat(${weekCount}, ${cellSize}px)`,
+            gridTemplateRows: `13px repeat(7, ${cellSize}px)`,
+            gap: gridGap,
+          }}
+        >
+          {monthLabels.map((label, wi) => {
+            if (!label) return null;
+            // Span a few week columns so a 3-letter month never bleeds into the
+            // next label. Clamped to the grid so no implicit columns form.
+            const span = Math.max(1, Math.min(4, weekCount - wi));
+            return (
+              <span
+                key={`m-${wi}`}
+                style={{
+                  gridColumn: `${wi + 2} / span ${span}`,
+                  gridRow: 1,
+                  // The final label has only one column; right-align it so a
+                  // 3-letter month overflows into the empty label row, not
+                  // past the right edge of the card.
+                  justifySelf: wi + 1 >= weekCount ? "end" : "start",
+                }}
+                className="whitespace-nowrap font-mono text-[10px] leading-3 text-ink-3"
+              >
+                {label}
+              </span>
+            );
+          })}
+
+          {DOW_RAIL.map((label, di) => (
+            <span
+              key={`dow-${di}`}
+              style={{ gridColumn: 1, gridRow: di + 2 }}
+              className="self-center pr-1 text-right font-mono text-[9px] leading-none text-ink-3"
+            >
+              {label}
+            </span>
+          ))}
+
+          {weeks.map((col, wi) =>
+            col.map((cell, di) =>
+              cell.future ? (
+                <span
+                  key={`f-${wi}-${di}`}
+                  aria-hidden
+                  style={{ gridColumn: wi + 2, gridRow: di + 2, width: cellSize, height: cellSize }}
+                />
+              ) : (
+                <button
+                  key={cell.date}
+                  type="button"
+                  style={{
+                    gridColumn: wi + 2,
+                    gridRow: di + 2,
+                    width: cellSize,
+                    height: cellSize,
+                    borderRadius: cellSize >= 24 ? 6 : cellSize >= 16 ? 4 : 3,
+                  }}
+                  aria-label={`${fmtDayLabel(cell.date, true)}: ${fmtTokens(cell.tokens)} tokens, ${fmtCost(cell.cost)}, ${fmtInt(cell.messages)} messages`}
+                  aria-pressed={scopedDay === cell.date}
+                  aria-current={cell.date === todayIso ? "date" : undefined}
+                  tabIndex={cell.date === preferredFocusDate ? 0 : -1}
+                  data-date={cell.date}
+                  onMouseEnter={() => onHoverDate(cell.date)}
+                  onFocus={() => onHoverDate(cell.date)}
+                  onMouseLeave={() => onLeaveDate(cell.date)}
+                  onBlur={() => onLeaveDate(cell.date)}
+                  onClick={() => onSelectDate(cell.date)}
+                  className={cn(
+                    GRID_STATE_CLASS,
+                    heatColor(cell.t),
+                    scopedDay === cell.date && "z-10 scale-[1.08] ring-2 ring-[#0058bc] motion-reduce:scale-100",
+                  )}
+                />
+              ),
+            ),
+          )}
+        </div>
+      </div>
+    ),
+    [
+      gridWidth,
+      rangeLabel,
+      onGridKeyDown,
+      railW,
+      weekCount,
+      cellSize,
+      gridGap,
+      monthLabels,
+      weeks,
+      scopedDay,
+      todayIso,
+      preferredFocusDate,
+      onHoverDate,
+      onLeaveDate,
+      onSelectDate,
+    ],
+  );
 
   const applyQuick = (q: Quick) => {
     setHeatmapDay(null);
@@ -458,7 +693,7 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
     : null;
 
   const prompt =
-    days.length > 0
+    safeDays.length > 0
       ? "Hover or focus a day to read tokens, spend and messages"
       : since || until
         ? "No tracked activity in this range"
@@ -470,7 +705,7 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
       initial={reduceMotion ? false : { opacity: 0, y: 16 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.45, delay: 0.08, ease: EASE }}
-      className="flex h-full flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)] content-visibility-auto"
+      className="flex h-full flex-col justify-between rounded-2xl border border-[#E4E1E8] bg-white p-5 shadow-[0_1px_3px_rgba(16,24,40,0.02),0_4px_12px_rgba(16,24,40,0.03)] content-visibility-auto"
     >
       <div>
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#F0EDEF] pb-3">
@@ -490,14 +725,14 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
             <span>
               <span className="font-sans text-[#626267]">Active days </span>
               <span className="font-semibold text-[#1b1b1d]">
-                {Math.round(reduceMotion ? stats.activeDays : animatedActive)}
+                <CountUpValue value={stats.activeDays} />
               </span>
             </span>
             <Rule />
             <span>
               <span className="font-sans text-[#626267]">Longest streak </span>
               <span className="font-semibold text-[#1b1b1d]">
-                {Math.round(reduceMotion ? stats.longest : animatedLongest)}d
+                <CountUpValue value={stats.longest} suffix="d" />
               </span>
             </span>
             <Rule />
@@ -582,7 +817,7 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
               </span>
               <Rule />
               <span className="tnum shrink-0 font-mono text-[#414755]">
-                {hovered.messages.toLocaleString()}{" "}
+                {fmtInt(hovered.messages)}{" "}
                 <span className="font-sans text-[#626267]">msgs</span>
               </span>
               <span className="ml-auto hidden shrink-0 font-sans text-[10px] text-ink-3 xl:block">
@@ -599,94 +834,7 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
         {/* Variable-window matrix: 7d/30d grow into larger calendar blocks,
             all-time shrinks to a compact year. No empty Nov–Jun sea. */}
         <div ref={gridRef} className="mt-3 overflow-x-auto pb-1">
-          <div style={{ width: gridWidth, margin: "0 auto" }}>
-            <div
-              role="group"
-              aria-label={`Daily activity, ${rangeLabel}`}
-              onKeyDown={onGridKeyDown}
-              className="grid"
-              style={{
-                gridTemplateColumns: `${railW}px repeat(${weekCount}, ${cellSize}px)`,
-                gridTemplateRows: `13px repeat(7, ${cellSize}px)`,
-                gap: gridGap,
-              }}
-            >
-              {monthLabels.map((label, wi) => {
-                if (!label) return null;
-                // Span a few week columns so a 3-letter month never bleeds into the
-                // next label. Clamped to the grid so no implicit columns form.
-                const span = Math.max(1, Math.min(4, weekCount - wi));
-                return (
-                  <span
-                    key={`m-${wi}`}
-                    style={{
-                      gridColumn: `${wi + 2} / span ${span}`,
-                      gridRow: 1,
-                      // The final label has only one column; right-align it so a
-                      // 3-letter month overflows into the empty label row, not
-                      // past the right edge of the card.
-                      justifySelf: wi + 1 >= weekCount ? "end" : "start",
-                    }}
-                    className="whitespace-nowrap font-mono text-[10px] leading-3 text-ink-3"
-                  >
-                    {label}
-                  </span>
-                );
-              })}
-
-              {DOW_RAIL.map((label, di) => (
-                <span
-                  key={`dow-${di}`}
-                  style={{ gridColumn: 1, gridRow: di + 2 }}
-                  className="self-center pr-1 text-right font-mono text-[9px] leading-none text-ink-3"
-                >
-                  {label}
-                </span>
-              ))}
-
-              {weeks.map((col, wi) =>
-                col.map((cell, di) =>
-                  cell.future ? (
-                    <span
-                      key={`f-${wi}-${di}`}
-                      aria-hidden
-                      style={{ gridColumn: wi + 2, gridRow: di + 2, width: cellSize, height: cellSize }}
-                    />
-                  ) : (
-                    <button
-                      key={cell.date}
-                      type="button"
-                      style={{
-                        gridColumn: wi + 2,
-                        gridRow: di + 2,
-                        width: cellSize,
-                        height: cellSize,
-                        borderRadius: cellSize >= 24 ? 6 : cellSize >= 16 ? 4 : 3,
-                      }}
-                      aria-label={`${fmtDayLabel(cell.date, true)}: ${fmtTokens(cell.tokens)} tokens, ${fmtCost(cell.cost)}, ${cell.messages.toLocaleString()} messages`}
-                      aria-pressed={scopedDay === cell.date}
-                      aria-current={cell.date === todayIso ? "date" : undefined}
-                      tabIndex={cell.date === preferredFocusDate ? 0 : -1}
-                      data-date={cell.date}
-                      onMouseEnter={() => setHovered(cell)}
-                      onFocus={() => setHovered(cell)}
-                      onMouseLeave={() => setHovered((h) => (h && h.date === cell.date ? null : h))}
-                      onBlur={() => setHovered((h) => (h && h.date === cell.date ? null : h))}
-                      onClick={() => {
-                        setHeatmapDay(cell.date);
-                        setRange(cell.date, cell.date);
-                      }}
-                      className={cn(
-                        "cursor-pointer transition-[transform,box-shadow] duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] hover:z-10 hover:scale-[1.12] hover:ring-1 hover:ring-inset hover:ring-[#0058bc]/60 focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-[#0058bc] motion-reduce:hover:scale-100",
-                        color(cell.t),
-                        scopedDay === cell.date && "z-10 scale-[1.08] ring-2 ring-[#0058bc] motion-reduce:scale-100",
-                      )}
-                    />
-                  ),
-                ),
-              )}
-            </div>
-          </div>
+          {gridElement}
         </div>
 
         <div className="mt-2 flex items-center justify-end gap-1.5 font-sans text-[10px] text-ink-3">
@@ -722,8 +870,8 @@ export default function Heatmap({ days, contextDays }: { days: DailyDTO[]; conte
         <Rule />
         <span>click any day to scope the dashboard</span>
         <span className="ml-auto">
-          {days.length > 0
-            ? `${days.length} tracked day${days.length === 1 ? "" : "s"}`
+          {safeDays.length > 0
+            ? `${safeDays.length} tracked day${safeDays.length === 1 ? "" : "s"}`
             : "no tracked days"}
         </span>
       </div>

@@ -5,7 +5,7 @@
  * Right: a live preview of a card that is authored at exact integer capture
  * dimensions (540×540, 420×746, 680×382 CSS px) and only *visually* scaled by a
  * transform on the outer preview wrapper — so `cardRef` always renders a
- * pixel-exact node at 3× for a 1620×1620 / 1260×2238 / 2040×1146 PNG.
+ * pixel-exact node captured at 2× for a 1080×1080 / 840×1492 / 1360×764 PNG.
  *
  * The card interior is 100% inline CSS + inline SVG: no external images, no
  * backdrop-filter, no Tailwind class dependence, fully deterministic.
@@ -1398,6 +1398,23 @@ function Toggle({
 /* Main                                                                */
 /* ------------------------------------------------------------------ */
 
+/** Single source of truth for the exported PNG raster scale (labels, buttons, capture). */
+const EXPORT_SCALE = 2;
+
+/** Resolve once webfonts are ready, or after a short timeout if they never resolve. */
+async function waitForFonts(timeoutMs = 1500): Promise<void> {
+  try {
+    const fonts = (document as Document & { fonts?: FontFaceSet }).fonts;
+    if (!fonts?.ready) return;
+    await Promise.race([
+      fonts.ready,
+      new Promise<void>((resolve) => window.setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch {
+    // Font Loading API unavailable — proceed without blocking the export.
+  }
+}
+
 export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
   const [aspectId, setAspectId] = useState<AspectId>("1:1");
   const [themeId, setThemeId] = useState<ThemeId>("obsidian");
@@ -1419,6 +1436,9 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
   const aspect = ASPECTS[aspectId];
   const layout = LAYOUTS[aspectId];
   const theme = THEMES[themeId];
+  // Actual raster dimensions captured at EXPORT_SCALE (matches ASPECTS.outW/outH).
+  const outW = aspect.w * EXPORT_SCALE;
+  const outH = aspect.h * EXPORT_SCALE;
   const innerW = aspect.w - layout.pad * 2;
   const colRight = rightColumnWidth(aspectId);
 
@@ -1478,7 +1498,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
 
   // Capture overrides: neutralize only layout-scale leaks (transform /
   // max-width from the preview scaler). Radius + background stay untouched
-  // so the 3× PNG matches the on-screen card — the old `borderRadius: "0"`
+  // so the 2× PNG matches the on-screen card — the old `borderRadius: "0"`
   // exported square corners while the preview showed rounded ones.
   const captureStyle: Partial<CSSStyleDeclaration> = {
     transform: "none",
@@ -1495,9 +1515,9 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
   const errIsFont = (e: unknown) => /font|css|loaded|network/i.test(e instanceof Error ? e.message : String(e));
 
   const renderPng = async (node: HTMLElement): Promise<string> => {
+    await waitForFonts();
     const { toPng } = await import("html-to-image");
-    // 9:16 story capped at 2x: 1260x2238 -> 840x1492 still crisp, ~40% faster.
-    const ratio = aspectId === "9:16" ? 2 : 3;
+    const ratio = EXPORT_SCALE;
     try {
       return await toPng(node, renderOpts(false, ratio));
     } catch (e) {
@@ -1507,8 +1527,9 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
   };
 
   const renderBlob = async (node: HTMLElement): Promise<Blob> => {
+    await waitForFonts();
     const { toBlob } = await import("html-to-image");
-    const ratio = aspectId === "9:16" ? 2 : 3;
+    const ratio = EXPORT_SCALE;
     let blob: Blob | null = null;
     try {
       blob = await toBlob(node, renderOpts(false, ratio));
@@ -1536,7 +1557,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
       a.download = `tokentracker-${aspectId.replace(":", "x")}-${data.exportDate}.png`;
       a.href = url;
       a.click();
-      flash(true, `${aspect.outW} × ${aspect.outH} PNG exported`);
+      flash(true, `${outW} × ${outH} PNG exported`);
     } catch (e) {
       flash(false, `Export failed — ${errText(e)}`);
     } finally {
@@ -1560,7 +1581,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
       flash(true, "PNG copied — paste it straight into Instagram or X");
     } catch (e) {
       if (blob) {
-        // Same 3× PNG, handed over as a file instead of silently failing.
+        // Same 2× PNG, handed over as a file instead of silently failing.
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.download = `tokentracker-${aspectId.replace(":", "x")}-${data.exportDate}.png`;
@@ -1648,13 +1669,13 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
           <div
             className="tnum flex items-center gap-0.5 rounded-lg border border-[#e5e5ea] bg-[#f4f3f8] p-0.5 font-mono text-[11px] text-[#414755]"
             role="status"
-            aria-label={`Export resolution ${aspect.outW} by ${aspect.outH} pixels`}
+            aria-label={`Export resolution ${outW} by ${outH} pixels`}
           >
             <span className="hidden rounded-md bg-white px-2 py-1 font-semibold text-[#0058bc] shadow-sm ring-1 ring-[#e5e5ea] lg:inline-flex">
-              3× PNG
+              2× PNG
             </span>
             <span className="px-2">
-              {aspect.outW} × {aspect.outH}
+              {outW} × {outH}
             </span>
           </div>
           {/* Hierarchy: Download is the primary file action (solid), Copy is
@@ -1686,7 +1707,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
             onClick={() => runAction("download", downloadPng)}
             disabled={busy !== null}
             aria-busy={busy === "download"}
-            aria-label={`Export PNG bundle at ${aspect.outW} by ${aspect.outH} pixels`}
+            aria-label={`Export PNG bundle at ${outW} by ${outH} pixels`}
             className="inline-flex max-w-full items-center gap-1.5 rounded-lg bg-[#0070eb] px-3 py-1.5 text-[12px] font-semibold text-white shadow-sm transition-all duration-300 ease-out hover:bg-[#0058bc] active:scale-[0.98] disabled:cursor-wait disabled:opacity-50 motion-reduce:transition-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0070eb] focus-visible:ring-offset-2 focus-visible:ring-offset-white"
           >
             {busy === "download" ? (
@@ -1701,7 +1722,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
             ) : (
               <DownloadSimple size={15} weight="bold" aria-hidden />
             )}
-            <span>{busy === "download" ? "Rendering…" : "Download 3×"}</span>
+            <span>{busy === "download" ? "Rendering…" : "Download 2×"}</span>
           </button>
         </div>
       </div>
@@ -1783,7 +1804,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
                       {a.w} by {a.h}
                     </span>
                     <span className="mt-1 block truncate font-mono text-[9px] opacity-60">
-                      {a.outW} by {a.outH}
+                      {a.w * EXPORT_SCALE} by {a.h * EXPORT_SCALE}
                     </span>
                   </button>
                 );
@@ -1901,7 +1922,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
           <Group
             icon={<DownloadSimple size={12} weight="bold" />}
             title="Export"
-            hint={`${aspect.outW} by ${aspect.outH} px`}
+            hint={`${outW} by ${outH} px`}
           >
             <div className="grid min-w-0 grid-cols-1 gap-2 min-[420px]:grid-cols-2">
               <button
@@ -1937,10 +1958,10 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
                 onClick={() => runAction("download", downloadPng)}
                 disabled={busy !== null}
                 aria-busy={busy === "download"}
-                aria-label={`Download PNG at ${aspect.outW} by ${aspect.outH} pixels`}
+                aria-label={`Download PNG at ${outW} by ${outH} pixels`}
                 className="group flex w-full min-w-0 items-center justify-center gap-2 rounded-xl bg-[#0070eb] px-3 py-2 text-[12px] font-semibold text-white shadow-sm transition-all duration-300 ease-out hover:bg-[#0058bc] active:scale-[0.98] disabled:cursor-wait disabled:opacity-50 motion-reduce:transition-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0070eb] focus-visible:ring-offset-2 focus-visible:ring-offset-white"
               >
-                <span>{busy === "download" ? "Rendering…" : "Download 3×"}</span>
+                <span>{busy === "download" ? "Rendering…" : "Download 2×"}</span>
                 <span
                   aria-hidden
                   className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors duration-300 ease-out motion-reduce:transition-none ${
@@ -1976,7 +1997,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
               </p>
             ) : (
               <p className="px-1 text-[11px] leading-snug text-ink-3">
-                Copy uses the system clipboard. Download writes a {aspect.outW} by {aspect.outH}{" "}
+                Copy uses the system clipboard. Download writes a {outW} by {outH}{" "}
                 PNG.
               </p>
             )}
@@ -1995,7 +2016,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[13px] font-semibold text-[#1c1c1e]">{aspect.label}</span>
               <span className="tnum rounded-full border border-[#e5e5ea] bg-[#f4f3f8] px-2 py-0.5 font-mono text-[11px] text-[#414755]">
-                {aspect.outW} by {aspect.outH} at 3×
+                {outW} by {outH} at 2×
               </span>
               <span className="text-[11px] text-ink-3">
                 {aspect.platform.replace(" · ", ", ")}
@@ -2029,7 +2050,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
             {/* outer preview wrapper: sizing box only — carries the preview-only
                 shadow + canvas fill so rounded corners match the export
                 (`backgroundColor: theme.canvas`). The capture node itself
-                stays shadow-free: shadows leak into the 3× PNG otherwise. */}
+                stays shadow-free: shadows leak into the 2× PNG otherwise. */}
             <div
               className="mx-auto"
               style={{
@@ -2178,7 +2199,7 @@ export default function PngCards({ snap }: { snap?: UsageSnapshotDTO }) {
               Preview {scale.toFixed(2)}×
             </span>
             <span className="rounded-full border border-[#0070eb]/25 bg-[#0070eb]/[0.06] px-2 py-0.5 font-semibold text-[#0058bc]">
-              Exports {aspect.outW} × {aspect.outH}
+              Exports {outW} × {outH}
             </span>
             <span className="rounded-full border border-[#e5e5ea] bg-white px-2 py-0.5">
               {data.hasData ? "live data" : "empty range"} · {theme.name}

@@ -5,7 +5,7 @@
  */
 import { eachDayOfInterval, format, parseISO } from "date-fns";
 import type { DailyDTO, UsageSnapshotDTO } from "../tauri";
-import { fmtCost, fmtPct, fmtTokens, splitCost, splitTokens } from "../format";
+import { fmtCost, fmtPct, fmtTokens, isActiveDay, splitCost, splitTokens } from "../format";
 import { getClientVisual } from "../client-color";
 import { estimateTextW } from "./geometry";
 import type { HeroMetric } from "./types";
@@ -148,13 +148,18 @@ function contiguous(daily: DailyDTO[]): SeriesPoint[] {
       messages: hit?.messages ?? 0,
     };
   });
-  return out.length > 400 ? out.slice(out.length - 400) : out;
+  // Keep the full contiguous calendar window: truncating here made the rhythm
+  // chart / streak disagree with the all-time totals and active-day counts
+  // computed below. Chart density is handled by `bucketize` instead.
+  return out;
 }
 
 /** Fallback series when the backend sends rows but no daily rollup. */
-function seriesFromRows(rows: UsageSnapshotDTO["rows"]): SeriesPoint[] {
+function seriesFromRows(rows: UsageSnapshotDTO["rows"] | undefined): SeriesPoint[] {
   const map = new Map<string, SeriesPoint>();
+  if (!Array.isArray(rows)) return [];
   for (const r of rows) {
+    if (!r) continue;
     const key = r.date || format(new Date(r.timestamp), "yyyy-MM-dd");
     const hit = map.get(key) ?? { date: key, tokens: 0, cost: 0, messages: 0 };
     hit.tokens += r.input + r.output + r.cache_read + r.cache_write + r.reasoning;
@@ -205,7 +210,7 @@ function streakInfo(series: SeriesPoint[]): { current: number; best: number } {
   let best = 0;
   let run = 0;
   for (const p of series) {
-    if (p.tokens > 0 || p.cost > 0) {
+    if (isActiveDay(p)) {
       run += 1;
       if (run > best) best = run;
     } else {
@@ -215,7 +220,7 @@ function streakInfo(series: SeriesPoint[]): { current: number; best: number } {
   let current = 0;
   for (let i = series.length - 1; i >= 0; i -= 1) {
     const p = series[i];
-    if (p.tokens > 0 || p.cost > 0) current += 1;
+    if (isActiveDay(p)) current += 1;
     else break;
   }
   return { current, best };
@@ -243,30 +248,35 @@ export function buildCardData(
   maxBuckets: number,
 ): CardData {
   const exportDate = format(new Date(), "yyyy-MM-dd");
-  const modelRows = snap?.models ?? [];
+  const modelRows = Array.isArray(snap?.models) ? snap.models : [];
+  const sessionCount = Array.isArray(snap?.sessions) ? snap.sessions.length : 0;
   const totalTokens = Math.max(
     0,
-    snap?.total_tokens ?? modelRows.reduce((a, m) => a + (m.tokens ?? 0), 0),
+    typeof snap?.total_tokens === "number" && Number.isFinite(snap.total_tokens)
+      ? snap.total_tokens
+      : modelRows.reduce((a, m) => a + (m?.tokens ?? 0), 0),
   );
   const totalCost = Math.max(
     0,
-    snap?.total_cost ?? modelRows.reduce((a, m) => a + (m.cost ?? 0), 0),
+    typeof snap?.total_cost === "number" && Number.isFinite(snap.total_cost)
+      ? snap.total_cost
+      : modelRows.reduce((a, m) => a + (m?.cost ?? 0), 0),
   );
-  const sessions = snap?.sessions.length ?? 0;
+  const sessions = sessionCount;
   const clientCount = new Set(
-    [...modelRows.map((m) => m.client), ...(snap?.clients ?? [])].filter(Boolean),
+    [
+      ...modelRows.map((m) => m?.client),
+      ...(Array.isArray(snap?.clients) ? snap.clients : []),
+    ].filter(Boolean),
   ).size;
 
-  const daily = snap?.daily ?? [];
-  const series = daily.length > 0 ? contiguous(daily) : seriesFromRows(snap?.rows ?? []);
-
-  const barValue = (p: { tokens: number; cost: number }) =>
-    metric === "tokens" ? p.tokens : p.cost;
+  const daily = Array.isArray(snap?.daily) ? snap.daily : [];
+  const series = daily.length > 0 ? contiguous(daily) : seriesFromRows(snap?.rows);
 
   const windowDays = series.length;
-  const activeDays = series.filter((p) => p.tokens > 0 || p.cost > 0).length;
+  const activeDays = series.filter((p) => isActiveDay(p)).length;
   const messages =
-    snap?.total_messages && snap.total_messages > 0
+    typeof snap?.total_messages === "number" && snap.total_messages > 0
       ? snap.total_messages
       : series.reduce((a, p) => a + p.messages, 0);
   const { current, best } = streakInfo(series);
@@ -355,7 +365,7 @@ export function buildCardData(
   for (const c of clients) c.share = clientTotal > 0 ? c.value / clientTotal : 0;
 
   const cacheHit = cacheHitOf(
-    modelRows.length > 0 ? modelRows : (snap?.rows ?? []),
+    modelRows.length > 0 ? modelRows : (Array.isArray(snap?.rows) ? snap.rows : []),
   );
 
   const bento: BentoCell[] =
@@ -384,10 +394,17 @@ export function buildCardData(
         ]
       : EMPTY_BENTO;
 
-  const rangeLabel =
-    series.length > 0
-      ? `${dayLabel(series[0].date)} — ${dayLabel(series[series.length - 1].date)}, ${format(parseISO(series[series.length - 1].date), "yyyy")}`
-      : "NO RANGE";
+  let rangeLabel = "NO RANGE";
+  if (series.length > 0) {
+    const lastDate = series[series.length - 1].date;
+    let endYear = lastDate.slice(0, 4);
+    try {
+      endYear = format(parseISO(lastDate), "yyyy");
+    } catch {
+      /* keep the string prefix fallback */
+    }
+    rangeLabel = `${dayLabel(series[0].date)} — ${dayLabel(lastDate)}, ${endYear}`;
+  }
 
   const hasData = totalTokens > 0 || totalCost > 0 || sessions > 0;
 

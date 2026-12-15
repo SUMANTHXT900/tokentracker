@@ -299,16 +299,19 @@ function normalizeDaily(rows: DailyDTO[] | undefined): SessionDayPoint[] {
 /**
  * Build the immutable card model. `now` is the modal's open-time snapshot so a
  * live session's elapsed time, rates and export date do not drift between the
- * preview and the 3× render.
+ * preview and the 2× render.
  */
 export function buildSessionCardData(
   detail: SessionDetailLike,
   now: number,
 ): SessionCardData {
   const snapshotAt = Number.isFinite(now) ? now : Date.now();
-  const trip = detail.trip ?? ({} as TripDTO);
-  const deltas = detail.deltas ?? {};
-  const rawModels = Array.isArray(detail.models) ? detail.models : [];
+  // Tolerate an absent/partial detail payload (loading or stubbed snapshots):
+  // every field below degrades to its honest empty default.
+  const safeDetail = (detail ?? {}) as SessionDetailLike;
+  const trip = safeDetail.trip ?? ({} as TripDTO);
+  const deltas = safeDetail.deltas ?? {};
+  const rawModels = Array.isArray(safeDetail.models) ? safeDetail.models : [];
   const models = buildModels(rawModels);
 
   const startMs = parseMs(trip.started_at);
@@ -317,7 +320,7 @@ export function buildSessionCardData(
   // older backend (before the flag existed) working.
   const isLive = trip.active === true || (!trip.stopped_at && trip.active !== false);
 
-  const reportedDuration = num(detail.duration_ms);
+  const reportedDuration = num(safeDetail.duration_ms);
   const computedDuration =
     startMs != null
       ? Math.max(0, (stopMs ?? (isLive ? snapshotAt : startMs)) - startMs)
@@ -340,12 +343,12 @@ export function buildSessionCardData(
   const messages = count(deltas.messages) || modelMessages;
   const cacheHit = streamTotal > 0 ? cacheRead / streamTotal : 0;
 
-  let clients = Array.isArray(detail.clients) ? buildClients(detail.clients) : [];
+  let clients = Array.isArray(safeDetail.clients) ? buildClients(safeDetail.clients) : [];
   if (clients.length === 0 && models.length > 0) clients = clientsFromModels(models);
 
-  const daily = normalizeDaily(detail.daily);
+  const daily = normalizeDaily(safeDetail.daily);
 
-  const reportedPeak = detail.peak_day;
+  const reportedPeak = safeDetail.peak_day;
   const reportedPeakTokens = reportedPeak ? num(reportedPeak.tokens) : 0;
   const derivedPeak = daily.reduce<SessionDayPoint | null>(
     (best, d) => (!best || d.tokens > best.tokens ? d : best),
@@ -368,7 +371,7 @@ export function buildSessionCardData(
           }
         : null;
 
-  const requestedTop = detail.top_model?.trim() || null;
+  const requestedTop = safeDetail.top_model?.trim() || null;
   const matchedTop = requestedTop
     ? models.find((m) => m.model === requestedTop || m.short === requestedTop) ?? null
     : null;
@@ -409,8 +412,8 @@ export function buildSessionCardData(
     cacheHit,
 
     sessions:
-      typeof detail.sessions === "number" && Number.isFinite(detail.sessions)
-        ? Math.max(0, Math.round(detail.sessions))
+      typeof safeDetail.sessions === "number" && Number.isFinite(safeDetail.sessions)
+        ? Math.max(0, Math.round(safeDetail.sessions))
         : null,
     modelsUsed: models.length,
     clientsUsed: clients.length,

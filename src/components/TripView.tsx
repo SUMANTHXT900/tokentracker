@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useState } from "react";
+import { createContext, useContext, useEffect, useMemo, useState } from "react";
 import { motion, MotionConfig, useReducedMotion } from "motion/react";
 import {
   ArrowClockwise,
@@ -23,6 +23,7 @@ import {
 import { useQueryClient } from "@tanstack/react-query";
 import {
   cmdStopTrip,
+  invalidateNonCancelling,
   useTripDetail,
   type DailyDTO,
   type ModelRowDTO,
@@ -172,6 +173,61 @@ function normalizeError(
 const fullNum = (n: number) =>
   (Number.isFinite(n) ? Math.max(0, Math.round(n)) : 0).toLocaleString("en-US");
 
+/** Stable empty fallback so memo deps never see a fresh `[]` each render. */
+const EMPTY_MODEL_ROWS: ModelRowDTO[] = [];
+
+/**
+ * Shared elapsed-time maths: closed sessions freeze at `stopped_at` / the
+ * backend duration, live sessions tick against `now`.
+ */
+function tripDurationMs(opts: {
+  isLive: boolean;
+  startedMs: number | null;
+  stoppedMs: number | null;
+  backendDurationMs: number | null;
+  now: number;
+}): number {
+  const { isLive, startedMs, stoppedMs, backendDurationMs, now } = opts;
+  const endMs = stoppedMs ?? (isLive ? now : startedMs);
+  const elapsedMs = startedMs != null && endMs != null ? Math.max(0, endMs - startedMs) : 0;
+  if (isLive) return elapsedMs;
+  if (stoppedMs != null && startedMs != null) return elapsedMs;
+  return backendDurationMs ?? elapsedMs;
+}
+
+/**
+ * One 1s clock shared by only the small live leaves that display
+ * time-dependent numbers. The provider re-renders on each tick but its
+ * `children` element identity is unchanged, so React bails out of the big
+ * dashboard subtree and only context consumers update.
+ */
+const LiveNowContext = createContext<number | null>(null);
+
+function LiveClockProvider({
+  active,
+  children,
+}: {
+  active: boolean;
+  children: React.ReactNode;
+}) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!active) return;
+    setNow(Date.now());
+    const t = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(t);
+  }, [active]);
+  return (
+    <LiveNowContext.Provider value={active ? now : null}>
+      {children}
+    </LiveNowContext.Provider>
+  );
+}
+
+function useLiveNow(): number | null {
+  return useContext(LiveNowContext);
+}
+
 /**
  * Calm animated figure: slides the new value in on change (spring bezier,
  * transform + opacity only — never a color flash). Reduced-motion renders
@@ -302,18 +358,6 @@ export default function TripView({
   const isLive = live && !trip?.stopped_at;
   const isComplete = !!trip && !isLive;
 
-  // 1s ticker so the live elapsed stopwatch ticks each second in real time
-  // (the query itself refreshes less often). Calm by design: plain text swap,
-  // tabular figures, never announced, never animated. Closed sessions freeze
-  // at `stopped_at`, so the interval is not mounted at all.
-  const [now, setNow] = useState(() => Date.now());
-  useEffect(() => {
-    if (!isLive) return;
-    setNow(Date.now());
-    const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
-  }, [isLive]);
-
   const stop = async () => {
     if (stopping) return;
     setStopping(true);
@@ -328,10 +372,11 @@ export default function TripView({
     }
     setStopOk("Focus session stopped. Final summary below.");
     // Cache refresh is best-effort: the stop already succeeded, so a failed
-    // invalidation must not be reported as a failed stop.
+    // invalidation must not be reported as a failed stop. Non-cancelling so we
+    // never abort the trip://stopped event's in-flight refresh and stack scans.
     await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["trips"] }),
-      queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
+      invalidateNonCancelling(queryClient, { queryKey: ["trips"] }),
+      invalidateNonCancelling(queryClient, { queryKey: ["trip", tripId], exact: true }),
     ]).catch(() => {});
     setStopping(false);
   };
@@ -389,6 +434,55 @@ export default function TripView({
   }
 
   if (isPending || !detail || !trip) return <TripViewSkeleton />;
+
+  return (
+    <TripDashboard
+      detail={detail}
+      trip={trip}
+      isLive={isLive}
+      isComplete={isComplete}
+      isFetching={isFetching}
+      stopping={stopping}
+      stopOk={stopOk}
+      stopErr={stopErr}
+      onStop={stop}
+      onBack={onBack}
+      onShare={onShare}
+    />
+  );
+}
+
+/**
+ * Full dashboard as a child component: the shell's error/skeleton early
+ * returns happen before this mounts, so every hook here runs unconditionally.
+ * Time-dependent readouts live in small leaves that subscribe to
+ * `LiveNowContext`; the rest of this tree is not reconciled every second.
+ */
+function TripDashboard({
+  detail,
+  trip,
+  isLive,
+  isComplete,
+  isFetching,
+  stopping,
+  stopOk,
+  stopErr,
+  onStop,
+  onBack,
+  onShare,
+}: {
+  detail: TripDetailView;
+  trip: TripDTO;
+  isLive: boolean;
+  isComplete: boolean;
+  isFetching: boolean;
+  stopping: boolean;
+  stopOk: string | null;
+  stopErr: string | null;
+  onStop: () => void;
+  onBack?: () => void;
+  onShare?: () => void;
+}) {
   const d = detail.deltas;
   const tokens = safeNumber(d?.tokens);
   const tokenSplit = splitTokens(tokens);
@@ -417,27 +511,20 @@ export default function TripView({
 
   const startedMs = parseTimestamp(trip.started_at);
   const stoppedMs = parseTimestamp(trip.stopped_at);
-  const endMs = stoppedMs ?? (isLive ? now : startedMs);
-  const elapsedMs =
-    startedMs != null && endMs != null ? Math.max(0, endMs - startedMs) : 0;
   const durationRaw = detail.duration_ms;
   const backendDurationMs =
     isFiniteNumber(durationRaw) && durationRaw >= 0 ? durationRaw : null;
   // Closed sessions trust the backend duration (the timestamps can be missing
-  // on legacy rows); live sessions use the timestamp clock + 1s ticker.
-  const displayDurationMs = isLive
-    ? elapsedMs
-    : stoppedMs != null && startedMs != null
-      ? elapsedMs
-      : backendDurationMs ?? elapsedMs;
-  const elapsed = fmtClock(displayDurationMs);
+  // on legacy rows); the summary banner only renders for closed sessions.
+  const closedDurationMs = tripDurationMs({
+    isLive: false,
+    startedMs,
+    stoppedMs,
+    backendDurationMs,
+    now: 0,
+  });
   const startedLabel = fmtTime(trip.started_at);
   const stoppedLabel = fmtDateTime(trip.stopped_at);
-
-  const elapsedMin = displayDurationMs / 60_000;
-  const elapsedHrs = displayDurationMs / 3_600_000;
-  const avgTokMin = elapsedMin > 0 ? tokens / elapsedMin : 0;
-  const burnRate = elapsedHrs > 0 ? cost / elapsedHrs : 0;
 
   const scope = trip.scope;
   const scopedClients = scope?.kind === "clients" ? scope.clients ?? [] : [];
@@ -458,42 +545,34 @@ export default function TripView({
   const validAfterHours =
     isFiniteNumber(afterHours) && afterHours > 0 ? afterHours : null;
   const deadlineMs = validAfterHours != null ? validAfterHours * 3_600_000 : null;
-  const remainingMs = deadlineMs != null ? Math.max(0, deadlineMs - elapsedMs) : null;
-  const progressPct =
-    deadlineMs != null && deadlineMs > 0
-      ? Math.min(100, (elapsedMs / deadlineMs) * 100)
-      : null;
-  const projectedCost =
-    deadlineMs != null && remainingMs != null
-      ? cost + burnRate * (remainingMs / 3_600_000)
-      : cost + burnRate; // manual / idle: pace for one more hour
 
   // Session models — per-model delta attribution over the session window.
-  // Memoized: TripView re-renders every second while live, sorts must not.
   const models = useMemo(
     () =>
-      [...(detail?.models ?? [])]
+      [...(detail.models ?? [])]
         .filter((m): m is ModelRowDTO => !!m && typeof m === "object")
         .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens)),
-    [detail?.models],
+    [detail.models],
   );
   const topModels = useMemo(() => models.slice(0, 5), [models]);
   const modelTotal = useMemo(() => models.reduce((sum, m) => sum + safeNumber(m.tokens), 0), [models]);
-  const topModel = detail?.top_model?.trim() || models[0]?.model || null;
+  const topModel = detail.top_model?.trim() || models[0]?.model || null;
 
   const clients: ClientRow[] = useMemo(
     () =>
-      [...(detail?.clients ?? [])]
+      [...(detail.clients ?? [])]
         .filter((c): c is ClientRow => !!c && typeof c === "object" && typeof c.client === "string")
         .sort((a, b) => safeNumber(b.tokens) - safeNumber(a.tokens)),
-    [detail?.clients],
+    [detail.clients],
   );
 
   // Baseline at session start. Per-model baseline attribution is honest here:
   // these are the totals that existed before the session began.
-  const baselineByModel = detail?.baseline?.by_model ?? [];
-  const baselineTotal = safeNumber(detail?.baseline?.totals?.tokens);
-  const baselineCost = safeNumber(detail?.baseline?.totals?.cost);
+  // Reuse a stable empty array when the backend omits by_model so the memo
+  // below does not invalidate on every render.
+  const baselineByModel = detail.baseline?.by_model ?? EMPTY_MODEL_ROWS;
+  const baselineTotal = safeNumber(detail.baseline?.totals?.tokens);
+  const baselineCost = safeNumber(detail.baseline?.totals?.cost);
   const showBaseline = baselineTotal > 0 || baselineByModel.length > 0;
   const baselineModels = useMemo(
     () =>
@@ -510,21 +589,22 @@ export default function TripView({
 
   // Peak day: explicit backend field first, then the daily series as fallback.
   const peakDay: DailyDTO | null = useMemo(() => {
-    if (detail?.peak_day) return detail.peak_day;
-    if (detail?.daily && detail.daily.length > 0) {
+    if (detail.peak_day) return detail.peak_day;
+    if (detail.daily && detail.daily.length > 0) {
       return detail.daily.reduce(
         (best, day) => (safeNumber(day.tokens) > safeNumber(best.tokens) ? day : best),
         detail.daily[0],
       );
     }
     return null;
-  }, [detail?.peak_day, detail?.daily]);
+  }, [detail.peak_day, detail.daily]);
 
   const reasonLabel = stopReasonLabel(trip.stop_reason);
   const sessionStamp = trip.name?.trim() || (isLive ? "Focus session" : "Completed focus session");
 
   return (
     <MotionConfig reducedMotion="user">
+      <LiveClockProvider active={isLive}>
       <motion.section
         aria-label={
           isLive ? `Live focus session ${sessionStamp}` : `Focus session summary ${sessionStamp}`
@@ -674,7 +754,7 @@ export default function TripView({
                     </p>
                     <p className="mt-0.5 text-xs leading-relaxed text-[#414755]">
                       {reasonLabel} · {stoppedLabel} · Duration{" "}
-                      {fmtDurationMs(displayDurationMs)}
+                      {fmtDurationMs(closedDurationMs)}
                     </p>
                   </div>
                 </div>
@@ -809,11 +889,13 @@ export default function TripView({
                       <AnimatedNumber value={cost} format={fmtCost} />
                     </strong>
                   </span>
-                  <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#0070eb]/25 bg-[#0070eb]/[0.08] px-2.5 py-1 font-mono text-xs text-[#0058bc]">
-                    <Lightning size={14} weight="light" className="text-[#0058bc]" aria-hidden="true" />
-                    Avg:&nbsp;
-                    <strong className="tnum font-semibold">{fullNum(avgTokMin)} tok/min</strong>
-                  </span>
+                  <AvgRatePill
+                    tokens={tokens}
+                    isLive={isLive}
+                    startedMs={startedMs}
+                    stoppedMs={stoppedMs}
+                    backendDurationMs={backendDurationMs}
+                  />
                   <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#e5e5ea] bg-white px-2.5 py-1 font-mono text-xs text-[#414755]">
                     <ChatCenteredText
                       size={14}
@@ -834,44 +916,14 @@ export default function TripView({
 
               <div className="hidden h-24 w-px justify-self-center bg-[#e5e5ea] lg:block" aria-hidden="true" />
 
-              <div className="min-w-0 space-y-3 lg:col-span-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.14em] text-ink-3">
-                    {isLive ? (
-                      <span className="breathe h-2 w-2 rounded-full bg-[#34c759]" aria-hidden="true" />
-                    ) : (
-                      <span className="h-2 w-2 rounded-full bg-[#0058bc]/40" aria-hidden="true" />
-                    )}
-                    <span>{isLive ? "Elapsed focus time" : "Session duration"}</span>
-                  </div>
-                  <span
-                    className={cn(
-                      "rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
-                      isLive
-                        ? "bg-[#0070eb]/[0.08] text-[#0058bc]"
-                        : "bg-[#006b27]/[0.08] text-[#006b27]",
-                    )}
-                  >
-                    {isLive ? "Live clock" : "Final"}
-                  </span>
-                </div>
-                <div
-                  className="tnum max-w-full font-mono text-4xl font-semibold tracking-tight text-[#1a1b1f] sm:text-5xl"
-                  aria-live="off"
-                  aria-label={`${isLive ? "Elapsed" : "Duration"} ${elapsed}`}
-                >
-                  {elapsed}
-                </div>
-                <div className="flex flex-col gap-0.5 text-[13px] text-ink-3 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
-                  <span>
-                    Started:{" "}
-                    <strong className="font-medium text-[#414755]">{startedLabel}</strong>
-                  </span>
-                  <span className="text-xs text-ink-3">
-                    {isLive ? "· Continuous flow" : `Stopped: ${stoppedLabel}`}
-                  </span>
-                </div>
-              </div>
+              <ElapsedBlock
+                isLive={isLive}
+                startedMs={startedMs}
+                stoppedMs={stoppedMs}
+                backendDurationMs={backendDurationMs}
+                startedLabel={startedLabel}
+                stoppedLabel={stoppedLabel}
+              />
             </div>
 
             {/* Action bar: stop lever + auto-stop condition. Hidden entirely for
@@ -881,7 +933,7 @@ export default function TripView({
                 <div className="flex min-w-0 flex-wrap items-center gap-3">
                   <button
                     type="button"
-                    onClick={stop}
+                    onClick={onStop}
                     disabled={stopping}
                     aria-busy={stopping}
                     aria-label={stopping ? "Stopping focus session…" : "Stop focus session"}
@@ -935,107 +987,24 @@ export default function TripView({
                     <Timer size={15} weight="light" className="text-ink-3" aria-hidden="true" />
                     <span className="font-medium">Auto-stop condition:</span>
                   </div>
-                  <div
-                    className="flex min-w-0 flex-wrap items-center gap-1 rounded-xl border border-[#e5e5ea] bg-[#f4f3f8] p-1"
-                    role="group"
-                    aria-label="Auto-stop condition"
-                  >
-                    {(
-                      [
-                        { id: "manual", label: "Manual only" },
-                        {
-                          id: "after",
-                          label:
-                            stopKind === "after" && validAfterHours != null
-                              ? `After ${fmtHours(validAfterHours)}h${remainingMs != null ? ` (${fmtClock(remainingMs)} left)` : ""}`
-                              : "After duration",
-                        },
-                        { id: "idle", label: "When idle" },
-                      ] as const
-                    ).map((o) => {
-                      const on = stopKind === o.id;
-                      return (
-                        <span
-                          key={o.id}
-                          className={cn(
-                            "tnum inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono",
-                            on
-                              ? "bg-[#0070eb]/10 font-semibold text-[#0058bc] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]"
-                              : "font-medium text-ink-3",
-                          )}
-                        >
-                          {on && (
-                            <>
-                              <span className="sr-only">Current:</span>
-                              <span
-                                className="h-1.5 w-1.5 rounded-full bg-[#0070eb]"
-                                aria-hidden="true"
-                              />
-                            </>
-                          )}
-                          {o.label}
-                        </span>
-                      );
-                    })}
-                  </div>
+                  <AutoStopOptions
+                    stopKind={stopKind}
+                    validAfterHours={validAfterHours}
+                    deadlineMs={deadlineMs}
+                    isLive={isLive}
+                    startedMs={startedMs}
+                    stoppedMs={stoppedMs}
+                    backendDurationMs={backendDurationMs}
+                  />
                 </div>
-                {progressPct != null && deadlineMs != null ? (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between text-xs font-medium">
-                      <span className="flex items-center gap-1.5 text-[#414755]">
-                        <ShieldCheck
-                          size={15}
-                          weight="light"
-                          className="text-[#0058bc]/70"
-                          aria-hidden="true"
-                        />
-                        Session time budget
-                      </span>
-                      <span className="tnum font-mono text-ink-3">
-                        <strong className="text-[#1a1b1f]">{elapsed}</strong>
-                        {" / "}
-                        {fmtClock(deadlineMs)}
-                        <span className="ml-1 font-bold text-[#0058bc]">
-                          ({progressPct.toFixed(1)}%)
-                        </span>
-                      </span>
-                    </div>
-                    <div
-                      className="h-2.5 w-full overflow-hidden rounded-full border border-[#e5e5ea] bg-[#eeedf3]"
-                      role="progressbar"
-                      aria-label="Session time budget used"
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-valuenow={Math.round(progressPct)}
-                    >
-                      <motion.div
-                        className="h-full w-full origin-left rounded-full bg-gradient-to-r from-[#0058bc] via-[#0070eb] to-[#4da3ff]"
-                        initial={false}
-                        animate={{ scaleX: Math.max(0, Math.min(1, progressPct / 100)) }}
-                        transition={{ duration: 0.7, ease: EASE }}
-                      />
-                    </div>
-                    <div className="flex items-center justify-between text-[11px] text-ink-3">
-                      <span>
-                        Remaining before auto-stop:{" "}
-                        <strong className="tnum font-mono text-[#414755]">
-                          {remainingMs != null ? fmtClock(remainingMs) : "—"}
-                        </strong>
-                      </span>
-                      <span className="font-medium text-[#0058bc]">
-                        {remainingMs != null && remainingMs > 0
-                          ? "Within budget"
-                          : "Budget reached"}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-xs text-ink-3">
-                    {stopKind === "idle"
-                      ? "Stops itself after token flow goes quiet — no deadline to track."
-                      : "Manual stop — this focus session runs until you stop it by hand."}
-                  </p>
-                )}
+                <BudgetProgress
+                  stopKind={stopKind}
+                  deadlineMs={deadlineMs}
+                  isLive={isLive}
+                  startedMs={startedMs}
+                  stoppedMs={stoppedMs}
+                  backendDurationMs={backendDurationMs}
+                />
               </div>
             )}
 
@@ -1046,37 +1015,15 @@ export default function TripView({
                 topModels.length > 0 ? "xl:grid-cols-3" : "xl:grid-cols-2",
               )}
             >
-              <div className="rounded-2xl border border-[#e5e5ea] bg-white p-4">
-                <p className="flex items-center gap-2 text-[13px] font-semibold text-[#1a1b1f]">
-                  <TrendUp
-                    size={15}
-                    weight="light"
-                    className="text-[#0058bc]/70"
-                    aria-hidden="true"
-                  />
-                  {isLive ? "Velocity & cost pace" : "Session pace"}
-                </p>
-                <div className="mt-3 grid grid-cols-2 gap-2">
-                  <div className="min-w-0 rounded-xl border border-[#e5e5ea] bg-[#f4f3f8] px-3 py-2">
-                    <p className="text-[11px] text-ink-3">Burn rate</p>
-                    <p className="tnum mt-0.5 break-words font-mono text-lg font-bold leading-tight text-[#1a1b1f]">
-                      {fmtCost(burnRate)}
-                      <span className="text-xs font-normal text-ink-3"> /hr</span>
-                    </p>
-                  </div>
-                  <div className="min-w-0 rounded-xl border border-[#e5e5ea] bg-[#f4f3f8] px-3 py-2">
-                    <p className="text-[11px] text-ink-3">
-                      {isLive ? "Projected spend" : "Session spend"}
-                    </p>
-                    <p className="tnum mt-0.5 break-words font-mono text-lg font-bold leading-tight text-[#1a1b1f]">
-                      {fmtCost(isLive ? projectedCost : cost)}
-                    </p>
-                  </div>
-                </div>
-                <p className="tnum mt-3 border-t border-[#e5e5ea] pt-2.5 font-mono text-[11px] text-ink-3">
-                  {fullNum(avgTokMin)} tok/min average
-                </p>
-              </div>
+              <VelocityCard
+                tokens={tokens}
+                cost={cost}
+                isLive={isLive}
+                startedMs={startedMs}
+                stoppedMs={stoppedMs}
+                backendDurationMs={backendDurationMs}
+                deadlineMs={deadlineMs}
+              />
 
               <div className="rounded-2xl border border-[#e5e5ea] bg-white p-4">
                 <p className="flex items-center gap-2 text-[13px] font-semibold text-[#1a1b1f]">
@@ -1332,6 +1279,339 @@ export default function TripView({
           </div>
         </div>
       </motion.section>
+      </LiveClockProvider>
     </MotionConfig>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Live leaves — the only components that re-render once per second.   */
+/* ------------------------------------------------------------------ */
+
+function ElapsedBlock({
+  isLive,
+  startedMs,
+  stoppedMs,
+  backendDurationMs,
+  startedLabel,
+  stoppedLabel,
+}: {
+  isLive: boolean;
+  startedMs: number | null;
+  stoppedMs: number | null;
+  backendDurationMs: number | null;
+  startedLabel: string;
+  stoppedLabel: string;
+}) {
+  const now = useLiveNow();
+  const displayDurationMs = tripDurationMs({
+    isLive,
+    startedMs,
+    stoppedMs,
+    backendDurationMs,
+    now: now ?? Date.now(),
+  });
+  const elapsed = fmtClock(displayDurationMs);
+  return (
+    <div className="min-w-0 space-y-3 lg:col-span-4">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 text-xs font-medium uppercase tracking-[0.14em] text-ink-3">
+          {isLive ? (
+            <span className="breathe h-2 w-2 rounded-full bg-[#34c759]" aria-hidden="true" />
+          ) : (
+            <span className="h-2 w-2 rounded-full bg-[#0058bc]/40" aria-hidden="true" />
+          )}
+          <span>{isLive ? "Elapsed focus time" : "Session duration"}</span>
+        </div>
+        <span
+          className={cn(
+            "rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase",
+            isLive
+              ? "bg-[#0070eb]/[0.08] text-[#0058bc]"
+              : "bg-[#006b27]/[0.08] text-[#006b27]",
+          )}
+        >
+          {isLive ? "Live clock" : "Final"}
+        </span>
+      </div>
+      <div
+        className="tnum max-w-full font-mono text-4xl font-semibold tracking-tight text-[#1a1b1f] sm:text-5xl"
+        aria-live="off"
+        aria-label={`${isLive ? "Elapsed" : "Duration"} ${elapsed}`}
+      >
+        {elapsed}
+      </div>
+      <div className="flex flex-col gap-0.5 text-[13px] text-ink-3 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+        <span>
+          Started:{" "}
+          <strong className="font-medium text-[#414755]">{startedLabel}</strong>
+        </span>
+        <span className="text-xs text-ink-3">
+          {isLive ? "· Continuous flow" : `Stopped: ${stoppedLabel}`}
+        </span>
+      </div>
+    </div>
+  );
+}
+
+function AvgRatePill({
+  tokens,
+  isLive,
+  startedMs,
+  stoppedMs,
+  backendDurationMs,
+}: {
+  tokens: number;
+  isLive: boolean;
+  startedMs: number | null;
+  stoppedMs: number | null;
+  backendDurationMs: number | null;
+}) {
+  const now = useLiveNow();
+  const displayDurationMs = tripDurationMs({
+    isLive,
+    startedMs,
+    stoppedMs,
+    backendDurationMs,
+    now: now ?? Date.now(),
+  });
+  const elapsedMin = displayDurationMs / 60_000;
+  const avgTokMin = elapsedMin > 0 ? tokens / elapsedMin : 0;
+  return (
+    <span className="inline-flex items-center gap-1.5 rounded-lg border border-[#0070eb]/25 bg-[#0070eb]/[0.08] px-2.5 py-1 font-mono text-xs text-[#0058bc]">
+      <Lightning size={14} weight="light" className="text-[#0058bc]" aria-hidden="true" />
+      Avg:&nbsp;
+      <strong className="tnum font-semibold">{fullNum(avgTokMin)} tok/min</strong>
+    </span>
+  );
+}
+
+function AutoStopOptions({
+  stopKind,
+  validAfterHours,
+  deadlineMs,
+  isLive,
+  startedMs,
+  stoppedMs,
+  backendDurationMs,
+}: {
+  stopKind: string;
+  validAfterHours: number | null;
+  deadlineMs: number | null;
+  isLive: boolean;
+  startedMs: number | null;
+  stoppedMs: number | null;
+  backendDurationMs: number | null;
+}) {
+  const now = useLiveNow();
+  const displayDurationMs = tripDurationMs({
+    isLive,
+    startedMs,
+    stoppedMs,
+    backendDurationMs,
+    now: now ?? Date.now(),
+  });
+  const remainingMs = deadlineMs != null ? Math.max(0, deadlineMs - displayDurationMs) : null;
+  return (
+    <div
+      className="flex min-w-0 flex-wrap items-center gap-1 rounded-xl border border-[#e5e5ea] bg-[#f4f3f8] p-1"
+      role="group"
+      aria-label="Auto-stop condition"
+    >
+      {(
+        [
+          { id: "manual", label: "Manual only" },
+          {
+            id: "after",
+            label:
+              stopKind === "after" && validAfterHours != null
+                ? `After ${fmtHours(validAfterHours)}h${remainingMs != null ? ` (${fmtClock(remainingMs)} left)` : ""}`
+                : "After duration",
+          },
+          { id: "idle", label: "When idle" },
+        ] as const
+      ).map((o) => {
+        const on = stopKind === o.id;
+        return (
+          <span
+            key={o.id}
+            className={cn(
+              "tnum inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 font-mono",
+              on
+                ? "bg-[#0070eb]/10 font-semibold text-[#0058bc] shadow-[inset_0_1px_0_rgba(255,255,255,0.9)]"
+                : "font-medium text-ink-3",
+            )}
+          >
+            {on && (
+              <>
+                <span className="sr-only">Current:</span>
+                <span
+                  className="h-1.5 w-1.5 rounded-full bg-[#0070eb]"
+                  aria-hidden="true"
+                />
+              </>
+            )}
+            {o.label}
+          </span>
+        );
+      })}
+    </div>
+  );
+}
+
+function BudgetProgress({
+  stopKind,
+  deadlineMs,
+  isLive,
+  startedMs,
+  stoppedMs,
+  backendDurationMs,
+}: {
+  stopKind: string;
+  deadlineMs: number | null;
+  isLive: boolean;
+  startedMs: number | null;
+  stoppedMs: number | null;
+  backendDurationMs: number | null;
+}) {
+  const now = useLiveNow();
+  const displayDurationMs = tripDurationMs({
+    isLive,
+    startedMs,
+    stoppedMs,
+    backendDurationMs,
+    now: now ?? Date.now(),
+  });
+  const elapsed = fmtClock(displayDurationMs);
+  const remainingMs = deadlineMs != null ? Math.max(0, deadlineMs - displayDurationMs) : null;
+  const progressPct =
+    deadlineMs != null && deadlineMs > 0
+      ? Math.min(100, (displayDurationMs / deadlineMs) * 100)
+      : null;
+  return progressPct != null && deadlineMs != null ? (
+    <div className="space-y-1.5">
+      <div className="flex items-center justify-between text-xs font-medium">
+        <span className="flex items-center gap-1.5 text-[#414755]">
+          <ShieldCheck
+            size={15}
+            weight="light"
+            className="text-[#0058bc]/70"
+            aria-hidden="true"
+          />
+          Session time budget
+        </span>
+        <span className="tnum font-mono text-ink-3">
+          <strong className="text-[#1a1b1f]">{elapsed}</strong>
+          {" / "}
+          {fmtClock(deadlineMs)}
+          <span className="ml-1 font-bold text-[#0058bc]">
+            ({progressPct.toFixed(1)}%)
+          </span>
+        </span>
+      </div>
+      <div
+        className="h-2.5 w-full overflow-hidden rounded-full border border-[#e5e5ea] bg-[#eeedf3]"
+        role="progressbar"
+        aria-label="Session time budget used"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(progressPct)}
+      >
+        <motion.div
+          className="h-full w-full origin-left rounded-full bg-gradient-to-r from-[#0058bc] via-[#0070eb] to-[#4da3ff]"
+          initial={false}
+          animate={{ scaleX: Math.max(0, Math.min(1, progressPct / 100)) }}
+          transition={{ duration: 0.7, ease: EASE }}
+        />
+      </div>
+      <div className="flex items-center justify-between text-[11px] text-ink-3">
+        <span>
+          Remaining before auto-stop:{" "}
+          <strong className="tnum font-mono text-[#414755]">
+            {remainingMs != null ? fmtClock(remainingMs) : "—"}
+          </strong>
+        </span>
+        <span className="font-medium text-[#0058bc]">
+          {remainingMs != null && remainingMs > 0
+            ? "Within budget"
+            : "Budget reached"}
+        </span>
+      </div>
+    </div>
+  ) : (
+    <p className="text-xs text-ink-3">
+      {stopKind === "idle"
+        ? "Stops itself after token flow goes quiet — no deadline to track."
+        : "Manual stop — this focus session runs until you stop it by hand."}
+    </p>
+  );
+}
+
+function VelocityCard({
+  tokens,
+  cost,
+  isLive,
+  startedMs,
+  stoppedMs,
+  backendDurationMs,
+  deadlineMs,
+}: {
+  tokens: number;
+  cost: number;
+  isLive: boolean;
+  startedMs: number | null;
+  stoppedMs: number | null;
+  backendDurationMs: number | null;
+  deadlineMs: number | null;
+}) {
+  const now = useLiveNow();
+  const displayDurationMs = tripDurationMs({
+    isLive,
+    startedMs,
+    stoppedMs,
+    backendDurationMs,
+    now: now ?? Date.now(),
+  });
+  const elapsedMin = displayDurationMs / 60_000;
+  const elapsedHrs = displayDurationMs / 3_600_000;
+  const avgTokMin = elapsedMin > 0 ? tokens / elapsedMin : 0;
+  const burnRate = elapsedHrs > 0 ? cost / elapsedHrs : 0;
+  const remainingMs = deadlineMs != null ? Math.max(0, deadlineMs - displayDurationMs) : null;
+  const projectedCost =
+    deadlineMs != null && remainingMs != null
+      ? cost + burnRate * (remainingMs / 3_600_000)
+      : cost + burnRate; // manual / idle: pace for one more hour
+  return (
+    <div className="rounded-2xl border border-[#e5e5ea] bg-white p-4">
+      <p className="flex items-center gap-2 text-[13px] font-semibold text-[#1a1b1f]">
+        <TrendUp
+          size={15}
+          weight="light"
+          className="text-[#0058bc]/70"
+          aria-hidden="true"
+        />
+        {isLive ? "Velocity & cost pace" : "Session pace"}
+      </p>
+      <div className="mt-3 grid grid-cols-2 gap-2">
+        <div className="min-w-0 rounded-xl border border-[#e5e5ea] bg-[#f4f3f8] px-3 py-2">
+          <p className="text-[11px] text-ink-3">Burn rate</p>
+          <p className="tnum mt-0.5 break-words font-mono text-lg font-bold leading-tight text-[#1a1b1f]">
+            {fmtCost(burnRate)}
+            <span className="text-xs font-normal text-ink-3"> /hr</span>
+          </p>
+        </div>
+        <div className="min-w-0 rounded-xl border border-[#e5e5ea] bg-[#f4f3f8] px-3 py-2">
+          <p className="text-[11px] text-ink-3">
+            {isLive ? "Projected spend" : "Session spend"}
+          </p>
+          <p className="tnum mt-0.5 break-words font-mono text-lg font-bold leading-tight text-[#1a1b1f]">
+            {fmtCost(isLive ? projectedCost : cost)}
+          </p>
+        </div>
+      </div>
+      <p className="tnum mt-3 border-t border-[#e5e5ea] pt-2.5 font-mono text-[11px] text-ink-3">
+        {fullNum(avgTokMin)} tok/min average
+      </p>
+    </div>
   );
 }

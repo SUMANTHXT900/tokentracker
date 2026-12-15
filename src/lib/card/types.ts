@@ -20,7 +20,7 @@ export interface AspectDef {
   /** Exact capture-node CSS pixels — never scaled, never maxWidth'd. */
   w: number;
   h: number;
-  /** w/h × 3 → the exported PNG raster size. */
+  /** w/h × 2 → the exported PNG raster size. */
   outW: number;
   outH: number;
   /** How many buckets the activity chart is allowed to use. */

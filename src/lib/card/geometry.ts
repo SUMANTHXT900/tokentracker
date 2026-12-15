@@ -164,8 +164,7 @@ export function sparkGeometry(input: {
   peakDate: string | null;
   peakIndex?: number;
 }): SparkGeom {
-  const { values, dates, width, height, labelFont, fmtValue, fmtDate } = input;
-  const n = Math.max(1, values.length);
+  const { width, height, labelFont, fmtValue, fmtDate } = input;
   const labelH = labelFont + 3;
   const barH = Math.max(8, Math.round(height * 0.1));
   const gapAboveBars = 5;
@@ -176,7 +175,35 @@ export function sparkGeometry(input: {
   // Inset the curve enough that the peak dot + its halo ring never clip.
   const pad = 7;
   const usable = Math.max(1, width - pad * 2);
-  const max = Math.max(...values, 0);
+
+  const rawValues = Array.isArray(input.values) ? input.values : [];
+  const dates = Array.isArray(input.dates) ? input.dates : [];
+  const startLabel = fmtDate(dates[0] ?? "");
+  const endLabel = fmtDate(dates[dates.length - 1] ?? "");
+
+  // Empty series (no usage yet / placeholder snapshot): return a valid zero
+  // geometry instead of dereferencing `pts[0]`/`pts[length - 1]`.
+  if (rawValues.length === 0) {
+    return {
+      linePath: "",
+      areaPath: "",
+      bars: [],
+      curveTop: top,
+      curveBottom: bottom,
+      avgY: bottom,
+      avgValue: 0,
+      avgLabel: fmtValue(0),
+      peak: null,
+      startLabel,
+      endLabel,
+    };
+  }
+
+  const values = rawValues.map((v) =>
+    typeof v === "number" && Number.isFinite(v) && v > 0 ? v : 0,
+  );
+  const n = values.length;
+  const max = values.reduce((best, v) => (v > best ? v : best), 0);
   const scaleMax = max > 0 ? max : 1;
 
   const xAt = (i: number) => (n === 1 ? pad + usable / 2 : pad + (usable * i) / (n - 1));
@@ -236,8 +263,8 @@ export function sparkGeometry(input: {
     avgValue,
     avgLabel: fmtValue(avgValue),
     peak,
-    startLabel: fmtDate(dates[0] ?? ""),
-    endLabel: fmtDate(dates[dates.length - 1] ?? ""),
+    startLabel,
+    endLabel,
   };
 }
 

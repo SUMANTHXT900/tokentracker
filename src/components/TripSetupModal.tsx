@@ -222,7 +222,8 @@ export default function TripSetupModal({
 
   const start = async () => {
     if (busy || running) return;
-    const trimmed = name.trim().slice(0, MAX_NAME_LENGTH);
+    // Code-point slicing: never split a UTF-16 surrogate pair (emoji) mid-name.
+    const trimmed = Array.from(name.trim()).slice(0, MAX_NAME_LENGTH).join("");
     const finalName = trimmed || defaultName;
     if (!all && selected.length === 0) {
       setErr("Pick at least one client or use All.");
@@ -336,9 +337,10 @@ export default function TripSetupModal({
                 <input
                   ref={nameRef}
                   value={name}
-                  maxLength={MAX_NAME_LENGTH}
                   onChange={(e) => {
-                    setName(e.target.value);
+                    // Enforce the 80 code-point cap in JS so emoji count as one
+                    // character and can never be cut into a lone surrogate.
+                    setName(Array.from(e.target.value).slice(0, MAX_NAME_LENGTH).join(""));
                     clearError();
                   }}
                   className="tnum mt-1.5 w-full rounded-xl border border-[#e5e5ea] bg-white px-3 py-2.5 text-sm text-[#1a1b1f] shadow-[inset_0_1px_2px_rgba(16,24,40,0.06)] placeholder:text-ink-3 focus:border-[#0070eb]/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0070eb]/40"

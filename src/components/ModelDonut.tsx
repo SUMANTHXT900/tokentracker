@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import * as echarts from "echarts/core";
 import { PieChart } from "echarts/charts";
@@ -103,7 +103,7 @@ interface Slice {
   value: number;
 }
 
-function DonutPanel({
+const DonutPanel = memo(function DonutPanel({
   chartRef,
   compact,
   totalLabel,
@@ -211,9 +211,9 @@ function DonutPanel({
       )}
     </div>
   );
-}
+});
 
-function RankedRows({
+const RankedRows = memo(function RankedRows({
   top10,
   effectiveMetric,
   total,
@@ -289,7 +289,7 @@ function RankedRows({
       })}
     </ol>
   );
-}
+});
 
 export default function ModelDonut({
   models,
@@ -300,18 +300,46 @@ export default function ModelDonut({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const firstRenderRef = useRef(true);
   const [view, setView] = useState<ViewMode>("auto");
   const [metric, setMetric] = useState<Metric>("cost");
   /** Measured ring box — keeps the centre readout inside the donut hole. */
   const [box, setBox] = useState({ w: 0, h: 0 });
-  const reduceMotion = useReducedMotion() ?? false;  const totalCost = useMemo(() => models.reduce((a, m) => a + m.cost, 0), [models]);
+  const reduceMotion = useReducedMotion() ?? false;
+
+  // Content-stabilized models: background refreshes with an unchanged payload
+  // must not recompute slices or re-run the ECharts option effect.
+  const safeModels: ModelRowDTO[] = Array.isArray(models) ? models : [];
+  const modelsSignature = useMemo(
+    () =>
+      safeModels
+        .map(
+          (m) =>
+            `${m?.client}:${m?.model}:${m?.provider}:${m?.tokens ?? 0}:${m?.cost ?? 0}:${m?.messages ?? 0}`,
+        )
+        .join("|"),
+    [safeModels],
+  );
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const stableModels = useMemo(() => safeModels, [modelsSignature]);
+
+  const totalCost = useMemo(
+    () => stableModels.reduce((a, m) => a + (Number.isFinite(m.cost) ? m.cost : 0), 0),
+    [stableModels],
+  );
   // Free / $0 contributor models: never render a blank chart — share by tokens.
   const effectiveMetric: Metric = totalCost === 0 ? "tokens" : metric;
 
-  const { slices, total, top10 } = useMemo(() => {
+  const { slices, total, top10, chartData } = useMemo(() => {
     const valueOf = (m: ModelRowDTO) =>
-      effectiveMetric === "cost" ? m.cost : m.tokens;
-    const sorted = [...models].sort((a, b) => valueOf(b) - valueOf(a));
+      effectiveMetric === "cost"
+        ? Number.isFinite(m.cost)
+          ? m.cost
+          : 0
+        : Number.isFinite(m.tokens)
+          ? m.tokens
+          : 0;
+    const sorted = [...stableModels].sort((a, b) => valueOf(b) - valueOf(a));
     const totalValue = sorted.reduce((a, m) => a + valueOf(m), 0);
 
     const top = sorted.slice(0, 5);
@@ -344,32 +372,66 @@ export default function ModelDonut({
       slices: out,
       total: totalValue,
       top10: sorted.slice(0, 10),
+      chartData: out.map((s) => ({
+        name: s.name,
+        value: s.value,
+        models: s.models,
+        tokens: s.tokens,
+        cost: s.cost,
+      })),
     };
-  }, [models, effectiveMetric]);
+  }, [stableModels, effectiveMetric]);
 
   // Auto is a deliberate composition: ring + full ranked list together.
   const resolvedView: "split" | "donut" | "bars" = view === "auto" ? "split" : view;
-  const hasUsage = models.length > 0 && total > 0;
+  const hasUsage = stableModels.length > 0 && total > 0;
+  const maxRowValue = useMemo(
+    () =>
+      top10.length > 0
+        ? Math.max(
+            ...top10.map((m) => (effectiveMetric === "cost" ? m.cost : m.tokens)),
+            0.0001,
+          )
+        : 1,
+    [top10, effectiveMetric],
+  );
 
   useEffect(() => {
     const el = ref.current;
-    if (resolvedView === "bars" || !el) {
+    if (resolvedView === "bars" || !el || !hasUsage) {
       // Clean disposal when switching to the HTML bars view (or emptying).
-      chartRef.current?.dispose();
+      try {
+        chartRef.current?.dispose();
+      } catch {
+        // ignore double-dispose races
+      }
       chartRef.current = null;
+      firstRenderRef.current = true;
       return;
     }
     if (chartRef.current && chartRef.current.getDom() !== el) {
       chartRef.current.dispose();
       chartRef.current = null;
+      firstRenderRef.current = true;
     }
-    if (!chartRef.current) chartRef.current = echarts.init(el);
+    try {
+      if (!chartRef.current) chartRef.current = echarts.init(el);
+    } catch {
+      chartRef.current = null;
+      return;
+    }
     const chart = chartRef.current;
+    if (!chart || chart.isDisposed?.()) return;
 
-    chart.setOption(
-      {
+    // Animate the first paint only; background data refreshes merge into the
+    // live instance with animation disabled instead of a notMerge rebuild.
+    const isInitial = firstRenderRef.current;
+    const animate = isInitial && !reduceMotion;
+    const option: echarts.EChartsCoreOption = {
         backgroundColor: "transparent",
-        animationDuration: reduceMotion ? 0 : 600,
+        animation: animate,
+        animationDuration: animate ? 600 : 0,
+        animationDurationUpdate: 0,
         animationEasing: "cubicOut",
         color: PALETTE,
         tooltip: {
@@ -434,45 +496,87 @@ export default function ModelDonut({
             label: { show: false },
             labelLine: { show: false },
             emphasis: { scale: true, scaleSize: 4 },
-            data: slices.map((s) => ({
-              name: s.name,
-              value: s.value,
-              models: s.models,
-              tokens: s.tokens,
-              cost: s.cost,
-            })),
+            data: chartData,
           },
         ],
-      },
-      { notMerge: true },
-    );
-  }, [slices, resolvedView, total, reduceMotion]);
+    };
+    try {
+      if (isInitial) {
+        chart.setOption(option, { notMerge: true });
+        firstRenderRef.current = false;
+      } else {
+        chart.setOption(
+          {
+            ...option,
+            animation: false,
+            animationDuration: 0,
+            animationDurationUpdate: 0,
+          },
+          { replaceMerge: ["series"] },
+        );
+      }
+    } catch {
+      // Never let a chart option error blank the card.
+    }
+  }, [slices, chartData, resolvedView, total, reduceMotion, hasUsage]);
 
   // Container-driven resize so layout/sidebar changes reflow the ring, plus a
   // measured box so the centre readout scales to the hole instead of overlapping it.
+  // Debounced (~120ms) so sidebar/layout animations don't rebuild the ring
+  // every frame; only resizes when the container size actually changed.
   useEffect(() => {
     const el = ref.current;
     // The observed node only exists when the ring is actually rendered.
     if (!el || resolvedView === "bars" || !hasUsage) return;
+    let timer = 0;
     const measure = () => {
-      chartRef.current?.resize();
+      const c = chartRef.current;
+      try {
+        if (c && !c.isDisposed?.()) {
+          const w = el.clientWidth;
+          const h = el.clientHeight;
+          if (c.getWidth() !== w || c.getHeight() !== h) c.resize();
+        }
+      } catch {
+        // resize on a torn-down instance must not crash the card
+      }
       const r = el.getBoundingClientRect();
       setBox((b) => (b.w === r.width && b.h === r.height ? b : { w: r.width, h: r.height }));
     };
-    const ro = new ResizeObserver(measure);
-    ro.observe(el);
+    const schedule = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(measure, 120);
+    };
+    let ro: ResizeObserver | null = null;
+    try {
+      ro = new ResizeObserver(schedule);
+      ro.observe(el);
+    } catch {
+      ro = null;
+    }
     measure();
-    return () => ro.disconnect();
+    return () => {
+      window.clearTimeout(timer);
+      try {
+        ro?.disconnect();
+      } catch {
+        // ignore
+      }
+    };
   }, [resolvedView, hasUsage]);
 
   useEffect(() => {
     return () => {
-      chartRef.current?.dispose();
+      try {
+        chartRef.current?.dispose();
+      } catch {
+        // ignore double-dispose races
+      }
       chartRef.current = null;
     };
   }, []);
 
-  if (models.length === 0) {
+  if (stableModels.length === 0) {
     return (
       <div className="rounded-2xl border border-[#E4E1E8] bg-white p-1.5 shadow-[0_1px_3px_rgba(0,0,0,0.02),0_4px_12px_rgba(0,0,0,0.03)]">
         <div className="flex h-72 flex-col items-center justify-center rounded-xl border border-dashed border-[#E4E1E8] bg-[#FAFAFC]">
@@ -501,13 +605,6 @@ export default function ModelDonut({
   const hole = measured ? Math.min(box.w, box.h) * 0.62 : 0;
   const numSize = measured ? Math.max(12, Math.min(20, hole * 0.17)) : 20;
   const capSize = measured ? Math.max(9, Math.min(11, hole * 0.1)) : 11;
-  const maxRowValue =
-    top10.length > 0
-      ? Math.max(
-          ...top10.map((m) => (effectiveMetric === "cost" ? m.cost : m.tokens)),
-          0.0001,
-        )
-      : 1;
 
   return (
     <motion.section
@@ -621,7 +718,7 @@ export default function ModelDonut({
         )}
       </div>
       <div className="mt-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 border-t border-[#F0EDEF] pt-4 font-sans text-[11px] text-ink-3">
-        <span className="shrink-0">{models.length} models tracked</span>
+        <span className="shrink-0">{stableModels.length} models tracked</span>
         <span className="min-w-0 font-medium text-[#0058bc]">Automatic cache discounting applied</span>
       </div>
     </motion.section>

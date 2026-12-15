@@ -22,32 +22,66 @@ export default function Titlebar() {
     const win = getCurrentWindow();
     let dead = false;
     let unlisten: (() => void) | undefined;
+    let raf = 0;
+    let maxReq = 0;
+    let lastKnown: boolean | null = null;
     const report = (e: unknown) => {
       // Never silent: a denied invoke means a missing capability entry.
       if (process.env.NODE_ENV !== "production") console.error("[titlebar]", e);
     };
+    const release = (fn: () => void) => {
+      try {
+        const result = fn() as unknown;
+        if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+          void Promise.resolve(result).catch(() => {});
+        }
+      } catch {
+        /* release-only */
+      }
+    };
+    const applyMax = (m: boolean) => {
+      if (dead || lastKnown === m) return;
+      lastKnown = m;
+      setMaximized(m);
+    };
+    const queryMax = () => {
+      if (dead) return;
+      const req = ++maxReq;
+      win
+        .isMaximized()
+        .then((m) => {
+          // Drop out-of-order responses from older resize checks.
+          if (!dead && req === maxReq) applyMax(m);
+        })
+        .catch(report);
+    };
+    // Coalesce bursts of resize events into one check per animation frame.
+    const scheduleMaxCheck = () => {
+      if (dead || raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = 0;
+        queryMax();
+      });
+    };
+    queryMax();
     win
-      .isMaximized()
-      .then((m) => {
-        if (!dead) setMaximized(m);
-      })
-      .catch(report);
-    win
-      .onResized(() => {
-        win
-          .isMaximized()
-          .then((m) => {
-            if (!dead) setMaximized(m);
-          })
-          .catch(report);
-      })
+      .onResized(scheduleMaxCheck)
       .then((u) => {
+        // Unmount may have happened before listen resolved: release immediately.
+        if (dead) {
+          release(u);
+          return;
+        }
         unlisten = u;
       })
       .catch(report);
     return () => {
       dead = true;
-      unlisten?.();
+      if (raf) cancelAnimationFrame(raf);
+      raf = 0;
+      const u = unlisten;
+      unlisten = undefined;
+      if (u) release(u);
     };
   }, [isTauri]);
 

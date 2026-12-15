@@ -4,7 +4,8 @@
  * A self-contained card surface (inline CSS only) authored at the exact
  * integer dimensions in `ASPECTS`, rendered inside a preview-only scale
  * wrapper. The capture node never carries a transform or backdrop-filter, so
- * `html-to-image` produces a 3× PNG that matches the preview.
+ * `html-to-image` produces a 2× PNG (840×1492 / 1080×1080 / 1360×764) that
+ * matches the preview.
  */
 import {
   useCallback,
@@ -51,6 +52,9 @@ import type {
   SessionDetailLike,
 } from "../lib/card/session";
 import { dayLabel, fmtCount } from "../lib/card/data";
+
+/** Single source of truth for the exported PNG raster scale (labels, capture). */
+const EXPORT_SCALE = 2;
 
 /* ------------------------------------------------------------------ */
 /* Card layout scale                                                   */
@@ -1295,7 +1299,7 @@ function CardFooter({
         Measured locally · tokentracker
       </span>
       <span style={{ ...numCss(layout.footerFont, theme.faint, 500), flexShrink: 0 }}>
-        {aspect.outW} × {aspect.outH}
+        {(aspect.w * EXPORT_SCALE)} × {(aspect.h * EXPORT_SCALE)}
       </span>
     </div>
   );
@@ -1481,14 +1485,22 @@ export default function SessionShareModal({
   const [busy, setBusy] = useState<Busy>(null);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [lastAction, setLastAction] = useState<Busy>(null);
-  const [frozen, setFrozen] = useState<{ detail: SessionDetailLike; now: number } | null>(null);
+  const [frozen, setFrozen] = useState<{
+    tripId: string;
+    detail: SessionDetailLike;
+    now: number;
+  } | null>(null);
   const [availW, setAvailW] = useState(0);
   const [viewportH, setViewportH] = useState(() =>
     typeof window !== "undefined" ? window.innerHeight : 800,
   );
 
   const openedAtRef = useRef(Date.now());
-  const frozenRef = useRef<{ detail: SessionDetailLike; now: number } | null>(null);
+  const frozenRef = useRef<{
+    tripId: string;
+    detail: SessionDetailLike;
+    now: number;
+  } | null>(null);
   const busyRef = useRef(false);
   const timerRef = useRef<number | null>(null);
   const cardRef = useRef<HTMLDivElement>(null);
@@ -1497,15 +1509,21 @@ export default function SessionShareModal({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
-  const { data, isError, error, refetch, isFetching } = useTripDetail(tripId, false);
+  const { data, isError, error, refetch, isFetching, isPlaceholderData } = useTripDetail(
+    tripId,
+    false,
+  );
 
   const aspect = ASPECTS[aspectId];
   const theme = THEMES[themeId];
   const uid = `ssm${useId().replace(/[^a-zA-Z0-9]/g, "")}`;
 
   const session = useMemo(
-    () => (frozen ? buildSessionCardData(frozen.detail, frozen.now) : null),
-    [frozen],
+    () =>
+      frozen && frozen.tripId === tripId
+        ? buildSessionCardData(frozen.detail, frozen.now)
+        : null,
+    [frozen, tripId],
   );
 
   /* Reset the frozen snapshot when a different trip is opened. */
@@ -1517,13 +1535,21 @@ export default function SessionShareModal({
   }, [tripId]);
 
   /* Freeze the first successful payload + open time. Never re-freeze on a
-     background refetch, so preview and export always match. */
+     background refetch, so preview and export always match. Guard against
+     React Query placeholderData from a previously opened trip: only freeze a
+     payload whose trip_id matches the requested tripId and is not placeholder. */
   useEffect(() => {
-    if (!data || frozenRef.current) return;
-    const snapshot = { detail: asSessionDetail(data), now: openedAtRef.current };
+    if (!data || isPlaceholderData) return;
+    if (data.trip?.trip_id !== tripId) return;
+    if (frozenRef.current?.tripId === tripId) return;
+    const snapshot = {
+      tripId,
+      detail: asSessionDetail(data),
+      now: openedAtRef.current,
+    };
     frozenRef.current = snapshot;
     setFrozen(snapshot);
-  }, [data]);
+  }, [data, isPlaceholderData, tripId]);
 
   /* Body scroll lock. */
   useEffect(() => {
@@ -1676,15 +1702,26 @@ export default function SessionShareModal({
 
   const waitForFonts = async () => {
     try {
-      await Promise.race([
-        document.fonts.ready,
-        new Promise<void>((resolve) => window.setTimeout(resolve, 2000)),
-      ]);
+      if (document.fonts?.ready) {
+        await Promise.race([
+          document.fonts.ready,
+          new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+        ]);
+      }
     } catch {
       /* font loading is best-effort */
     }
+    // Two frames let the webview paint with the settled fonts; a timeout keeps
+    // hidden/background tabs from stalling the export forever.
     await new Promise<void>((resolve) => {
-      window.requestAnimationFrame(() => window.requestAnimationFrame(() => resolve()));
+      let settled = false;
+      const finish = () => {
+        if (settled) return;
+        settled = true;
+        resolve();
+      };
+      window.requestAnimationFrame(() => window.requestAnimationFrame(finish));
+      window.setTimeout(finish, 250);
     });
   };
 
@@ -1706,10 +1743,10 @@ export default function SessionShareModal({
   const renderPng = async (node: HTMLElement): Promise<string> => {
     const { toPng } = await import("html-to-image");
     try {
-      return await toPng(node, renderOpts(false, 3));
+      return await toPng(node, renderOpts(false, EXPORT_SCALE));
     } catch (e) {
       if (!errIsFont(e)) throw e;
-      return await toPng(node, renderOpts(true, 3));
+      return await toPng(node, renderOpts(true, EXPORT_SCALE));
     }
   };
 
@@ -1717,12 +1754,12 @@ export default function SessionShareModal({
     const { toBlob } = await import("html-to-image");
     let blob: Blob | null = null;
     try {
-      blob = await toBlob(node, renderOpts(false, 3));
+      blob = await toBlob(node, renderOpts(false, EXPORT_SCALE));
     } catch (e) {
       if (!errIsFont(e)) throw e;
       blob = null;
     }
-    if (!blob) blob = await toBlob(node, renderOpts(true, 3));
+    if (!blob) blob = await toBlob(node, renderOpts(true, EXPORT_SCALE));
     if (!blob) throw new Error("renderer returned an empty image");
     return blob;
   };
@@ -1735,7 +1772,7 @@ export default function SessionShareModal({
       if (!node) throw new Error("card node unavailable");
       const url = await renderPng(node);
       triggerDownload(url, session.fileName);
-      flash("ok", `${aspect.outW} × ${aspect.outH} PNG exported`);
+      flash("ok", `${(aspect.w * EXPORT_SCALE)} × ${(aspect.h * EXPORT_SCALE)} PNG exported`);
     } catch (e) {
       flash("error", `Export failed — ${errorText(e)}`);
     } finally {
@@ -1765,7 +1802,7 @@ export default function SessionShareModal({
         const url = URL.createObjectURL(blob);
         triggerDownload(url, session.fileName);
         window.setTimeout(() => URL.revokeObjectURL(url), 5000);
-        flash("warn", `Clipboard blocked — downloaded the 3× PNG instead (${errorText(e)})`);
+        flash("warn", `Clipboard blocked — downloaded the 2× PNG instead (${errorText(e)})`);
       } else {
         flash("error", `Copy failed — ${errorText(e)}`);
       }
@@ -1810,7 +1847,7 @@ export default function SessionShareModal({
     void refetch();
   };
 
-  const aspectNote = `${aspect.w} × ${aspect.h} CSS px · ${aspect.outW} × ${aspect.outH} export`;
+  const aspectNote = `${aspect.w} × ${aspect.h} CSS px · ${(aspect.w * EXPORT_SCALE)} × ${(aspect.h * EXPORT_SCALE)} export`;
 
   return (
     <div
@@ -1866,7 +1903,7 @@ export default function SessionShareModal({
               </div>
               <div className="flex shrink-0 items-center gap-2">
                 <span className="tnum hidden items-center rounded-lg border border-[#e5e5ea] bg-[#f4f3f8] px-2.5 py-1.5 font-mono text-[10.5px] text-[#414755] sm:inline-flex">
-                  3× PNG · {aspect.outW} × {aspect.outH}
+                  2× PNG · {(aspect.w * EXPORT_SCALE)} × {(aspect.h * EXPORT_SCALE)}
                 </span>
                 <button
                   type="button"
@@ -1892,7 +1929,7 @@ export default function SessionShareModal({
                     </span>
                     {session ? (
                       <span className="text-[11px] text-ink-3">
-                        Preview at {Math.round(scale * 100)}% · export at 3×
+                        Preview at {Math.round(scale * 100)}% · export at 2×
                       </span>
                     ) : null}
                   </div>
@@ -2068,7 +2105,7 @@ export default function SessionShareModal({
                           onClick={() => setAspect(id)}
                           disabled={controlsDisabled}
                           aria-pressed={on}
-                          aria-label={`${a.label}, exports at ${a.outW} by ${a.outH} pixels`}
+                          aria-label={`${a.label}, exports at ${a.w * EXPORT_SCALE} by ${a.h * EXPORT_SCALE} pixels`}
                           className={`min-w-0 rounded-lg border px-1.5 py-1.5 text-left transition-all duration-200 ease-out active:scale-[0.98] disabled:cursor-wait disabled:opacity-50 motion-reduce:transition-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0070eb]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white ${
                             on
                               ? "border-[#0070eb]/30 bg-white text-[#0058bc] shadow-sm"
@@ -2153,7 +2190,7 @@ export default function SessionShareModal({
 
                 <p className="mt-3 border-t border-[#f2f2f7] pt-2.5 text-[10px] leading-snug text-ink-3">
                   The capture node stays at exact integer pixels. Only the preview wrapper is
-                  scaled, so the 3× PNG matches the card.
+                  scaled, so the 2× PNG matches the card.
                 </p>
               </aside>
             </div>
@@ -2192,7 +2229,7 @@ export default function SessionShareModal({
                     aria-hidden
                     className="h-1.5 w-1.5 rounded-full bg-emerald-500"
                   />
-                  Rendered locally · {aspect.outW} × {aspect.outH} px
+                  Rendered locally · {(aspect.w * EXPORT_SCALE)} × {(aspect.h * EXPORT_SCALE)} px
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <button
@@ -2200,7 +2237,7 @@ export default function SessionShareModal({
                     onClick={() => void copyPng()}
                     disabled={actionsDisabled}
                     aria-busy={busy === "copy"}
-                    aria-label={`Copy focus session card as a ${aspect.outW} by ${aspect.outH} pixel PNG`}
+                    aria-label={`Copy focus session card as a ${(aspect.w * EXPORT_SCALE)} by ${(aspect.h * EXPORT_SCALE)} pixel PNG`}
                     className="inline-flex min-h-[38px] items-center gap-2 rounded-xl border border-[#e5e5ea] bg-white px-3.5 py-2 text-[12px] font-semibold text-[#1c1c1e] transition-all duration-200 ease-out hover:bg-[#f4f3f8] active:scale-[0.98] disabled:cursor-wait disabled:opacity-50 motion-reduce:transition-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0070eb]/60 focus-visible:ring-offset-2 focus-visible:ring-offset-white"
                   >
                     {busy === "copy" ? (
@@ -2222,7 +2259,7 @@ export default function SessionShareModal({
                     onClick={() => void downloadPng()}
                     disabled={actionsDisabled}
                     aria-busy={busy === "download"}
-                    aria-label={`Download focus session card at 3×, ${aspect.outW} by ${aspect.outH} pixels`}
+                    aria-label={`Download focus session card at 2×, ${(aspect.w * EXPORT_SCALE)} by ${(aspect.h * EXPORT_SCALE)} pixels`}
                     className="inline-flex min-h-[38px] items-center gap-2 rounded-xl bg-[#0070eb] px-3.5 py-2 text-[12px] font-semibold text-white shadow-sm transition-all duration-200 ease-out hover:bg-[#0058bc] active:scale-[0.98] disabled:cursor-wait disabled:opacity-50 motion-reduce:transition-none focus:outline-none focus-visible:ring-2 focus-visible:ring-[#0070eb] focus-visible:ring-offset-2 focus-visible:ring-offset-white"
                   >
                     {busy === "download" ? (
@@ -2237,7 +2274,7 @@ export default function SessionShareModal({
                     ) : (
                       <DownloadSimple size={15} weight="bold" aria-hidden />
                     )}
-                    <span>{busy === "download" ? "Rendering…" : "Download 3×"}</span>
+                    <span>{busy === "download" ? "Rendering…" : "Download 2×"}</span>
                   </button>
                 </div>
               </div>

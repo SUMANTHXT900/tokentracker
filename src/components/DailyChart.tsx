@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import * as echarts from "echarts/core";
 import { LineChart, type LineSeriesOption } from "echarts/charts";
@@ -202,6 +202,25 @@ function ChartSkeleton() {
   );
 }
 
+/** Leaf-only count-up for the total readout: ticks never re-render the card. */
+const AnimatedMetricTotal = memo(function AnimatedMetricTotal({
+  value,
+  metric,
+  color,
+}: {
+  value: number;
+  metric: Metric;
+  color: string;
+}) {
+  const reduceMotion = useReducedMotion() ?? false;
+  const animated = useCountUp(value);
+  return (
+    <span className="font-semibold" style={{ color }}>
+      {fmtMetric(reduceMotion ? value : animated, metric)}
+    </span>
+  );
+});
+
 export default function DailyChart({
   days,
   loading,
@@ -211,6 +230,7 @@ export default function DailyChart({
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
+  const firstRenderRef = useRef(true);
   const [metric, setMetric] = useState<Metric>("tokens");
   // Multi-series selection (Tokens mode). Hooks stay above every early return.
   const [activeSeries, setActiveSeries] = useState<TokenSeriesKey[]>(["total"]);
@@ -218,50 +238,35 @@ export default function DailyChart({
   // Defensive: parent may pass undefined/null mid-fetch; never let .length throw.
   const safeDays: DailyDTO[] = Array.isArray(days) ? days : [];
   const hasData = safeDays.length > 0;
-  // Hooks must run unconditionally (Rules of Hooks): compute + animate
-  // before any early return so hook order never shifts between renders.
-  const totalValue = safeDays.reduce((a, d) => a + metricValue(d, metric), 0);
-  const animatedTotal = useCountUp(totalValue);
 
-  useEffect(() => {
-    const el = ref.current;
-    if (!el || safeDays.length === 0) {
-      // Detached-DOM fix: always tear the instance down when the series goes
-      // empty so a later mount re-initializes cleanly on the fresh element.
-      try {
-        chartRef.current?.dispose();
-      } catch {
-        // ECharts may throw on double-dispose; safe to ignore.
-      }
-      chartRef.current = null;
-      return;
-    }
-    // If the container element was remounted, drop the stale instance.
-    if (chartRef.current && chartRef.current.getDom() !== el) {
-      try {
-        chartRef.current.dispose();
-      } catch {
-        // ignore stale-instance teardown errors
-      }
-      chartRef.current = null;
-    }
-    try {
-      if (!chartRef.current) chartRef.current = echarts.init(el);
-    } catch {
-      chartRef.current = null;
-      return;
-    }
-    const chart = chartRef.current;
-    if (!chart || chart.isDisposed?.()) return;
-    const style = METRIC_STYLE[metric];
+  // Content signature: background snapshot refreshes hand us new array/object
+  // identities even when the daily rollup is unchanged. Stabilizing on content
+  // keeps the ECharts effect from re-running (and re-animating) then.
+  const dataSignature = useMemo(
+    () =>
+      safeDays
+        .map(
+          (d) =>
+            `${d.date}:${toFinite(d.tokens)}:${toFinite(d.cost)}:${toFinite(d.messages)}:${toFinite(d.input)}:${toFinite(d.output)}:${toFinite(d.cache_read)}:${toFinite(d.cache_write)}:${toFinite(d.reasoning)}`,
+        )
+        .join("|"),
+    [safeDays],
+  );
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const stableDays = useMemo(() => safeDays, [dataSignature]);
 
-    const sorted = [...safeDays].sort((a, b) => (a.date < b.date ? -1 : 1));
+  // All heavy chart derivations in one memo keyed on content/metric/series.
+  const derived = useMemo(() => {
+    const sorted = [...stableDays].sort((a, b) =>
+      a.date < b.date ? -1 : a.date > b.date ? 1 : 0,
+    );
     const values = sorted.map((d) => metricValue(d, metric));
-    const costScale = values.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
-    const costDecimals = costAxisDecimals(costScale);
-    // One day would draw a zero-width line with symbols hidden; force the dot.
-    const onePoint = sorted.length === 1;
-
+    const totalValue = values.reduce((a, v) => a + v, 0);
+    const avgValue = sorted.length > 0 ? totalValue / sorted.length : 0;
+    const peak = sorted.reduce<DailyDTO | null>(
+      (best, d) => (!best || metricValue(d, metric) > metricValue(best, metric) ? d : best),
+      null,
+    );
     // Multi-series model (Tokens mode): visible = toggled ON and carrying data.
     // Falls back to Total so the chart never renders an empty series list.
     const isTokens = metric === "tokens";
@@ -275,6 +280,66 @@ export default function DailyChart({
           return vis.length > 0 ? vis : [TOKEN_SERIES[0]];
         })()
       : [];
+    // A toggle is usable only when at least one day carries that breakdown.
+    const tokenAvailability: Record<TokenSeriesKey, boolean> = {
+      total: true,
+      input: sorted.some((d) => tokenSeriesValue(d, "input") > 0),
+      cache: sorted.some((d) => tokenSeriesValue(d, "cache") > 0),
+      cache_write: sorted.some((d) => tokenSeriesValue(d, "cache_write") > 0),
+      output: sorted.some((d) => tokenSeriesValue(d, "output") > 0),
+      reasoning: sorted.some((d) => tokenSeriesValue(d, "reasoning") > 0),
+    };
+    return {
+      sorted,
+      values,
+      totalValue,
+      avgValue,
+      peak,
+      isTokens,
+      shown,
+      tokenAvailability,
+    };
+  }, [stableDays, metric, activeSeries]);
+
+  useEffect(() => {
+    const el = ref.current;
+    if (!el || stableDays.length === 0) {
+      // Detached-DOM fix: always tear the instance down when the series goes
+      // empty so a later mount re-initializes cleanly on the fresh element.
+      try {
+        chartRef.current?.dispose();
+      } catch {
+        // ECharts may throw on double-dispose; safe to ignore.
+      }
+      chartRef.current = null;
+      firstRenderRef.current = true;
+      return;
+    }
+    // If the container element was remounted, drop the stale instance.
+    if (chartRef.current && chartRef.current.getDom() !== el) {
+      try {
+        chartRef.current.dispose();
+      } catch {
+        // ignore stale-instance teardown errors
+      }
+      chartRef.current = null;
+      firstRenderRef.current = true;
+    }
+    try {
+      if (!chartRef.current) chartRef.current = echarts.init(el);
+    } catch {
+      chartRef.current = null;
+      return;
+    }
+    const chart = chartRef.current;
+    if (!chart || chart.isDisposed?.()) return;
+    const style = METRIC_STYLE[metric];
+    const { sorted, values, isTokens, shown } = derived;
+
+    const costScale = values.reduce((max, v) => Math.max(max, Math.abs(v)), 0);
+    const costDecimals = costAxisDecimals(costScale);
+    // One day would draw a zero-width line with symbols hidden; force the dot.
+    const onePoint = sorted.length === 1;
 
     const lineSeries: LineSeriesOption[] = isTokens
       ? shown.map((s) => {
@@ -319,16 +384,19 @@ export default function DailyChart({
           },
         ];
 
-    try {
-      chart.setOption(
-      {
+    // Animate only the first paint of a chart instance. Background data
+    // refreshes / metric or series toggles merge into the live instance with
+    // animation disabled instead of replaying a full notMerge re-init.
+    const isInitial = firstRenderRef.current;
+    const animate = isInitial && !reduceMotion;
+    const option: echarts.EChartsCoreOption = {
         backgroundColor: "transparent",
-        animation: !reduceMotion,
-        animationDuration: reduceMotion ? 0 : 900,
-        animationDurationUpdate: reduceMotion ? 0 : 600,
+        animation: animate,
+        animationDuration: animate ? 900 : 0,
+        animationDurationUpdate: animate ? 600 : 0,
         animationEasing: "cubicOut",
         animationEasingUpdate: "cubicOut",
-        animationDelay: (idx: number) => (reduceMotion ? 0 : idx * 4),
+        animationDelay: (idx: number) => (animate ? idx * 4 : 0),
         animationDelayUpdate: () => 0,
         tooltip: {
           trigger: "axis",
@@ -420,13 +488,26 @@ export default function DailyChart({
           },
         },
         series: lineSeries,
-      },
-      { notMerge: true },
-    );
+    };
+    try {
+      if (isInitial) {
+        chart.setOption(option, { notMerge: true });
+        firstRenderRef.current = false;
+      } else {
+        chart.setOption(
+          {
+            ...option,
+            animation: false,
+            animationDuration: 0,
+            animationDurationUpdate: 0,
+          },
+          { replaceMerge: ["series"] },
+        );
+      }
     } catch {
       // Never let a chart option error blank the page; empty state covers it.
     }
-  }, [safeDays, metric, reduceMotion, activeSeries]);
+  }, [derived, stableDays, metric, reduceMotion]);
 
   // Container-driven resize: ResizeObserver alone covers container shifts
   // and viewport changes affecting the div. Debounced to avoid resize storms.
@@ -485,22 +566,8 @@ export default function DailyChart({
     );
   }
 
-  const avgValue = safeDays.length > 0 ? totalValue / safeDays.length : 0;
-  const peak = safeDays.reduce<DailyDTO | null>(
-    (best, d) => (!best || metricValue(d, metric) > metricValue(best, metric) ? d : best),
-    null,
-  );
   const style = METRIC_STYLE[metric];
-  const displayTotal = reduceMotion ? totalValue : animatedTotal;
-  // A toggle is usable only when at least one day carries that breakdown.
-  const tokenAvailability: Record<TokenSeriesKey, boolean> = {
-    total: true,
-    input: safeDays.some((d) => tokenSeriesValue(d, "input") > 0),
-    cache: safeDays.some((d) => tokenSeriesValue(d, "cache") > 0),
-    cache_write: safeDays.some((d) => tokenSeriesValue(d, "cache_write") > 0),
-    output: safeDays.some((d) => tokenSeriesValue(d, "output") > 0),
-    reasoning: safeDays.some((d) => tokenSeriesValue(d, "reasoning") > 0),
-  };
+  const { totalValue, avgValue, peak, tokenAvailability } = derived;
 
   return (
     <motion.section
@@ -597,9 +664,7 @@ export default function DailyChart({
       <div className="tnum mt-2.5 flex flex-wrap items-center gap-x-2.5 gap-y-1 font-mono text-[11px]">
         <span>
           <span className="font-sans text-[#626267]">total </span>
-          <span className="font-semibold" style={{ color: style.color }}>
-            {fmtMetric(displayTotal, metric)}
-          </span>
+          <AnimatedMetricTotal value={totalValue} metric={metric} color={style.color} />
         </span>
         <span aria-hidden className="h-3 w-px bg-[#E4E1E8]" />
         <span>

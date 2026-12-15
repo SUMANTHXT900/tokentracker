@@ -228,6 +228,12 @@ pub struct WindowBounds {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingShow {
+    bounds: WindowBounds,
+    maximized: bool,
+}
+
 #[derive(Default)]
 struct SessionInner {
     restoring: bool,
@@ -241,6 +247,10 @@ struct SessionInner {
     generation: u64,
     /// Rate-limits the debounce task spawn during a continuous drag/resize.
     last_schedule: Option<Instant>,
+    /// Initial show/maximize handshake armed by `init` while the window is
+    /// hidden. Consumed once the frontend shows the window or the fallback
+    /// timer fires, so the maximize is applied exactly once.
+    pending_show: Option<PendingShow>,
 }
 
 /// Managed state shared by the window-event handler and the exit hook.
@@ -270,6 +280,66 @@ impl WindowSession {
         inner.last_normal = Some(bounds);
         inner.last_maximized = maximized;
         inner.saved = false;
+    }
+
+    /// Arm the hidden-window show handshake: keep geometry tracking suspended
+    /// until the window is shown (by the frontend after first paint, or by the
+    /// backend fallback timer), then apply the saved maximize state once.
+    pub fn arm_initial_show(&self, bounds: WindowBounds, maximized: bool) {
+        let mut inner = self.lock();
+        inner.restoring = true;
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.last_normal = Some(bounds);
+        inner.last_maximized = maximized;
+        inner.saved = false;
+        inner.pending_show = Some(PendingShow { bounds, maximized });
+    }
+
+    /// Finish the hidden-window show handshake once the window is visible (or
+    /// when the fallback timer forces visibility). Idempotent: only the first
+    /// caller consumes the pending show and applies the saved maximize state.
+    pub fn finish_initial_show(&self, window: &WebviewWindow, force_show: bool) {
+        let visible = window.is_visible().unwrap_or(false);
+        if !force_show && !visible {
+            return;
+        }
+        let pending = {
+            let mut inner = self.lock();
+            if force_show || visible {
+                inner.pending_show.take()
+            } else {
+                None
+            }
+        };
+        let Some(pending) = pending else {
+            if force_show && !window.is_visible().unwrap_or(false) {
+                // `init` failed or never armed the handshake: never leave the
+                // app invisible.
+                let _ = window.show();
+            }
+            return;
+        };
+        if force_show || !window.is_visible().unwrap_or(false) {
+            if let Err(err) = window.show() {
+                eprintln!("tokentracker: window show failed: {err}");
+            }
+        }
+        // Maximize after show: maximizing a hidden Win32 window is
+        // nondeterministic (observed: sticks on one launch, not the next).
+        if pending.maximized {
+            if let Err(err) = window.maximize() {
+                eprintln!("tokentracker: window maximize failed: {err}");
+            }
+        }
+        // Re-assert the pre-maximize bounds and invalidate any commit
+        // scheduled by the maximize transition, then resume geometry tracking.
+        self.set_normal(pending.bounds, pending.maximized);
+        self.end_restore();
+        let _ = window.set_focus();
+    }
+
+    fn finish_if_visible(&self, window: &WebviewWindow) {
+        self.finish_initial_show(window, false);
     }
 
     /// Re-assert the known windowed bounds after the startup maximize. The
@@ -467,30 +537,39 @@ fn monitor_areas(window: &WebviewWindow) -> Vec<MonitorArea> {
     areas
 }
 
-/// Apply persisted geometry to the (hidden) main window, then show it.
+/// Apply persisted geometry to the (hidden) main window without showing it.
 ///
 /// Call from `setup`; the window is created with `visible: false` so the
-/// default-sized rect never paints before the restored state is applied.
+/// frontend can show it after the first paint (the webview showing a blank
+/// white frame before React paints is what this handshake avoids). The
+/// maximize state is applied once the window becomes visible, either from the
+/// frontend's `show()` or from the ~2s backend fallback timer in `lib.rs`.
 pub fn init(app: &AppHandle) -> tauri::Result<()> {
     let Some(window) = app.get_webview_window("main") else {
         return Ok(());
     };
 
     let session = app.state::<WindowSession>();
-    session.begin_restore();
 
     let monitors = monitor_areas(&window);
     let prefs = state_path(app)
         .map(|path| load_prefs(&path))
         .unwrap_or_default();
     let prefs = sanitize_prefs(prefs, &monitors);
-    session.seed(prefs.bounds(), prefs.maximized);
+    session.arm_initial_show(prefs.bounds(), prefs.maximized);
 
     let event_window = window.clone();
     let event_app = app.clone();
     window.on_window_event(move |event| match event {
         WindowEvent::Resized(_) | WindowEvent::Moved(_) => {
-            event_app.state::<WindowSession>().observe(&event_window);
+            let session = event_app.state::<WindowSession>();
+            session.finish_if_visible(&event_window);
+            session.observe(&event_window);
+        }
+        WindowEvent::Focused(true) => {
+            event_app
+                .state::<WindowSession>()
+                .finish_if_visible(&event_window);
         }
         WindowEvent::CloseRequested { .. } => {
             save_window_state(&event_app, &event_window);
@@ -506,27 +585,18 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
     if let Err(err) = window.set_position(PhysicalPosition::new(prefs.x, prefs.y)) {
         eprintln!("tokentracker: window set_position failed: {err}");
     }
+    Ok(())
+}
 
-    // Show first, then maximize. Maximizing a hidden Win32 window is
-    // nondeterministic (observed: it sticks on one launch, not the next);
-    // showing first makes the maximized state reliable. The window is still
-    // positioned/sized before its first paint, so this does not flash a
-    // default-sized frame.
-    let shown = window.show();
-    if shown.is_ok() && prefs.maximized {
-        if let Err(err) = window.maximize() {
-            eprintln!("tokentracker: window maximize failed: {err}");
-        }
+/// Safety-net timer target (~2s after setup): if the frontend has not shown
+/// the window yet, show it now and apply the pending maximize/focus state so
+/// the app can never be left invisible.
+pub fn fallback_show(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let session = app.state::<WindowSession>();
+        let visible = window.is_visible().unwrap_or(false);
+        session.finish_initial_show(&window, !visible);
     }
-    // The maximize transition can emit a monitor-sized Resized while
-    // `is_maximized()` still reads false. Re-assert the pre-maximize bounds
-    // and invalidate any commit scheduled by that transition.
-    session.set_normal(prefs.bounds(), prefs.maximized);
-    session.end_restore();
-    if shown.is_ok() {
-        let _ = window.set_focus();
-    }
-    shown
 }
 
 /// Snapshot the live window and persist it. Called from `CloseRequested` and

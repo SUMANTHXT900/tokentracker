@@ -1,4 +1,13 @@
-import { useCallback, useEffect, useMemo, useRef, useState, lazy, Suspense } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  lazy,
+  Suspense,
+  type HTMLAttributes,
+} from "react";
 import { createPortal } from "react-dom";
 import { AnimatePresence, MotionConfig, motion } from "motion/react";
 import {
@@ -39,7 +48,9 @@ import {
   onUsageUpdated,
   onTripStopped,
   debounceVoid,
+  invalidateNonCancelling,
   normalizeFilters,
+  type Filters,
   type ModelRowDTO,
   type ProjectRowDTO,
 } from "./lib/tauri";
@@ -49,8 +60,6 @@ import { cn } from "./lib/cn";
 import { getClientVisual } from "./lib/client-color";
 import { fmtTokens, fmtCost, fmtCostPrecise, fmtPct, fmtDurationMs } from "./lib/format";
 import KpiCards from "./components/KpiCards";
-import DailyChart from "./components/DailyChart";
-import ModelDonut from "./components/ModelDonut";
 import Heatmap from "./components/Heatmap";
 import SessionsTable from "./components/SessionsTable";
 import ExpandableModal from "./components/ExpandableModal";
@@ -69,6 +78,58 @@ const TripView = lazy(() => import("./components/TripView"));
 const SessionShareModal = lazy(() => import("./components/SessionShareModal"));
 const PngCards = lazy(() => import("./components/PngCards"));
 const UsageDetail = lazy(() => import("./components/UsageDetail"));
+// Charts pull in ECharts; keep them out of the initial boot chunk too.
+const DailyChart = lazy(() => import("./components/DailyChart"));
+const ModelDonut = lazy(() => import("./components/ModelDonut"));
+
+/** Warm a route chunk on hover/focus so navigation feels instant. */
+function prefetchPage(page: Page): void {
+  switch (page) {
+    case "usage":
+      void import("./components/UsageDetail");
+      break;
+    case "trips":
+      void import("./components/TripView");
+      void import("./components/TripSetupModal");
+      break;
+    case "cards":
+      void import("./components/PngCards");
+      break;
+    default:
+      break;
+  }
+}
+
+/** Call an unlisten handle safely; late async unlistens may return promises. */
+function releaseUnlisten(u: (() => void) | null | undefined): void {
+  if (!u) return;
+  try {
+    const result = u() as unknown;
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void Promise.resolve(result).catch(() => {});
+    }
+  } catch {
+    /* release-only */
+  }
+}
+
+/** Deep-compare per-client aggregate maps to avoid redundant App renders. */
+function sameClientStats(
+  a: Record<string, ClientStat>,
+  b: Record<string, ClientStat>,
+): boolean {
+  const ak = Object.keys(a);
+  const bk = Object.keys(b);
+  if (ak.length !== bk.length) return false;
+  for (const k of ak) {
+    const x = a[k];
+    const y = b[k];
+    if (!y || x.tokens !== y.tokens || x.sessions !== y.sessions || x.cost !== y.cost) {
+      return false;
+    }
+  }
+  return true;
+}
 
 function ChartFallback() {
   return (
@@ -262,7 +323,7 @@ function BootOverlay() {
                     ? "Reading local logs…"
                     : stage === 1
                       ? "Still reading — large log history…"
-                      : "Taking longer than usual — retrying quietly…"
+                      : "Taking longer than usual — still scanning local logs…"
                 }
               />
             </div>
@@ -297,12 +358,29 @@ export default function App() {
   const focusTripId = useStore((s) => s.focusTripId);
   const setFocusTripId = useStore((s) => s.setFocusTripId);
   const filters = useMemo(() => normalizeFilters({ clients, since, until }), [clients, since, until]);
-  const { data: snap, isFetching, isPending, isError, refetch: refetchSnap } = useSnapshot(filters);
+  const {
+    data: snap,
+    isFetching,
+    isPending,
+    isError,
+    isPlaceholderData: snapPlaceholder,
+    dataUpdatedAt: snapUpdatedAt,
+    refetch: refetchSnap,
+  } = useSnapshot(filters);
   // Client-scope stats must describe the current date range even while a filter
   // hides other clients, so this second query is deliberately unfiltered. When
   // no client is selected it shares the main query key and costs nothing.
   const statsFilters = useMemo(() => ({ clients: [] as string[], since, until }), [since, until]);
   const { data: statsSnap, isPlaceholderData: statsPlaceholder } = useSnapshot(statsFilters);
+  // Heatmap context geometry is date-unfiltered + all-client. Query keys dedupe
+  // it with the main/stats queries when their filters are already empty, and it
+  // only runs on the pages that actually render the heatmap.
+  const contextFilters = useMemo<Filters>(() => ({ clients: [], since: null, until: null }), []);
+  const contextEnabled = page === "overview" || page === "calendar";
+  const { data: contextSnap, isPlaceholderData: contextPlaceholder } = useSnapshot(contextFilters, {
+    enabled: contextEnabled,
+  });
+  const contextDays = contextSnap && !contextPlaceholder ? contextSnap.daily : undefined;
   const { data: live } = useLiveStatus();
   const {
     data: tripsData,
@@ -330,16 +408,19 @@ export default function App() {
   const [confirmingDeleteId, setConfirmingDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [scanning, setScanning] = useState(false);
+  const scanningRef = useRef(false);
   const [presetDays, setPresetDays] = useState<number | null>(null);
-  // Re-render at local midnight so "Today"/"Last 7 days" never describe
-  // yesterday's window after the app has been left open overnight.
-  // 60s interval + visibility recalc: cheap, no day-long timer handle.
-  const [dayTick, setDayTick] = useState(0);
+  // Track the local calendar day (YYYY-MM-DD) instead of a minute tick, so the
+  // app only re-renders at midnight (or on visibility return the next day).
+  const [dayKey, setDayKey] = useState(() => ymd(new Date()));
   useEffect(() => {
-    const checkMidnight = () => setDayTick((t) => t + 1);
-    const timer = window.setInterval(checkMidnight, 60_000);
+    const checkDay = () => {
+      const today = ymd(new Date());
+      setDayKey((prev) => (prev === today ? prev : today));
+    };
+    const timer = window.setInterval(checkDay, 60_000);
     const onVis = () => {
-      if (document.visibilityState === "visible") checkMidnight();
+      if (document.visibilityState === "visible") checkDay();
     };
     document.addEventListener("visibilitychange", onVis);
     return () => {
@@ -347,13 +428,28 @@ export default function App() {
       document.removeEventListener("visibilitychange", onVis);
     };
   }, []);
-  const updater = useUpdater();
+  // Defer the boot update check until the initial snapshot has settled (data
+  // or error) so it never competes with the boot scan.
+  const updater = useUpdater(!!snap || isError);
+  const downloadTimerRef = useRef<number | null>(null);
+  const modelsRevealTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current);
+      if (modelsRevealTimerRef.current !== null) {
+        window.clearTimeout(modelsRevealTimerRef.current);
+      }
+    },
+    [],
+  );
   // Release-notes popup "Download now": land on Settings → App updates so the
   // user sees the progress UI first, then start the download there.
   const goDownloadUpdate = useCallback(() => {
     updater.closeNotes();
     setPage("settings");
-    window.setTimeout(() => {
+    if (downloadTimerRef.current !== null) window.clearTimeout(downloadTimerRef.current);
+    downloadTimerRef.current = window.setTimeout(() => {
+      downloadTimerRef.current = null;
       document.getElementById("app-updates")?.scrollIntoView({ behavior: "smooth", block: "start" });
       void updater.startDownload();
     }, 650);
@@ -373,7 +469,13 @@ export default function App() {
     }
     setPage("models");
     // Sync crossfade (~200ms), no wait gate: anchor after enter.
-    window.setTimeout(reveal, 240);
+    if (modelsRevealTimerRef.current !== null) {
+      window.clearTimeout(modelsRevealTimerRef.current);
+    }
+    modelsRevealTimerRef.current = window.setTimeout(() => {
+      modelsRevealTimerRef.current = null;
+      reveal();
+    }, 240);
   }, [page, setPage]);
 
   const runningTripElapsedLabel = runningTrip ? (
@@ -407,22 +509,32 @@ export default function App() {
   // client never hides the rest; adopt directly when nothing is filtered.
   // O(n) via Set — no quadratic includes on large client lists.
   const [seenClients, setSeenClients] = useState<string[]>([]);
+  const hasClientFilter = clients.length > 0;
   useEffect(() => {
     const source = statsSnap ?? snap;
     if (!source) return;
+    const incoming = Array.isArray(source.clients) ? source.clients : [];
     setSeenClients((prev) => {
-      if (clients.length === 0) return [...source.clients];
+      if (!hasClientFilter) {
+        if (prev.length === incoming.length && prev.every((c, i) => c === incoming[i])) {
+          return prev;
+        }
+        return [...incoming];
+      }
       const seen = new Set<string>();
       const ordered: string[] = [];
-      for (const c of [...source.clients, ...prev]) {
+      for (const c of [...incoming, ...prev]) {
         if (!seen.has(c)) {
           seen.add(c);
           ordered.push(c);
         }
       }
+      if (prev.length === ordered.length && prev.every((c, i) => c === ordered[i])) {
+        return prev;
+      }
       return ordered;
     });
-  }, [statsSnap, snap, clients]);
+  }, [statsSnap, snap, hasClientFilter]);
   const knownClients = seenClients.length > 0 ? seenClients : (statsSnap?.clients ?? snap?.clients ?? []);
 
   // Per-client stats for the dropdown. Keyed by the selected range so a range
@@ -434,7 +546,9 @@ export default function App() {
   }>({ key: "", map: {} });
   useEffect(() => {
     if (!statsSnap || statsPlaceholder) return;
-    const m: Record<string, ClientStat> = {};
+    // Null-prototype map: client names like "constructor" are plain keys, not
+    // inherited Object.prototype members.
+    const m: Record<string, ClientStat> = Object.create(null);
     const stat = (c: string): ClientStat => {
       if (!m[c]) m[c] = { tokens: 0, sessions: 0, cost: 0 };
       return m[c];
@@ -453,63 +567,160 @@ export default function App() {
         stat(s.client).cost += s.cost;
       }
     }
-    setStatsState({ key: statsKey, map: m });
+    setStatsState((prev) => {
+      if (prev.key === statsKey && sameClientStats(prev.map, m)) return prev;
+      return { key: statsKey, map: m };
+    });
   }, [statsSnap, statsPlaceholder, statsKey]);
   const clientStats = statsState.key === statsKey ? statsState.map : {};
 
-  // Live watcher: Tauri emits usage://updated on fs change → debounced refetch
-  // (placeholderData keeps old UI, no flash). Single subscription, no
-  // re-subscribe on trip change; running id read via ref to avoid storms.
-  const runningTripIdRef = useRef(runningTripId);
+  // Live watcher: Tauri emits usage://updated on fs change → 750ms debounce →
+  // one coalesced, non-cancelling refresh loop. Events arriving mid-fetch set
+  // `dirty`, guaranteeing one follow-up refresh after the in-flight fetch
+  // settles, then the loop stops. Single subscription; running id/page read
+  // via refs so trip/page changes never re-subscribe.
+  const runningTripIdRef = useRef<string | null>(runningTripId);
   runningTripIdRef.current = runningTripId;
+  const pageRef = useRef<Page>(page);
+  pageRef.current = page;
   useEffect(() => {
-    const debounced = debounceVoid(() => {
-      queryClient.invalidateQueries({ queryKey: ["usage"] });
-      queryClient.invalidateQueries({ queryKey: ["live-status"] });
-      const rid = runningTripIdRef.current;
-      if (rid) {
-        queryClient.invalidateQueries({ queryKey: ["trip", rid] });
+    let disposed = false;
+    let running = false;
+    let dirty = false;
+    let announce = false;
+    let lastTripRefresh = 0;
+    const TRIP_DETAIL_REFRESH_MS = 5_000;
+
+    const flush = async () => {
+      if (disposed) return;
+      running = true;
+      try {
+        do {
+          dirty = false;
+          const shouldAnnounce = announce;
+          announce = false;
+          // cancelRefetch:false — never abort an in-flight Tauri snapshot call.
+          // If one is already running, refetchQueries joins it; `dirty` (set by
+          // a debounced watcher event) makes this loop fetch once more after.
+          try {
+            await queryClient.refetchQueries(
+              { queryKey: ["usage"], type: "active" },
+              { cancelRefetch: false },
+            );
+          } catch {
+            /* refetchQueries swallows per-query errors; keep the loop alive */
+          }
+          if (disposed) break;
+          // Live trip detail lives on the Focus page; throttle its refresh so
+          // watcher bursts don't refetch the trip on every fs event.
+          const rid = runningTripIdRef.current;
+          const now = Date.now();
+          if (
+            rid &&
+            pageRef.current === "trips" &&
+            now - lastTripRefresh >= TRIP_DETAIL_REFRESH_MS
+          ) {
+            lastTripRefresh = now;
+            void queryClient.refetchQueries(
+              { queryKey: ["trip", rid], exact: true },
+              { cancelRefetch: false },
+            );
+          }
+          if (shouldAnnounce && !disposed) setScanMsg("Auto-updated");
+        } while (dirty && !disposed);
+      } finally {
+        running = false;
       }
-      setScanMsg("Auto-updated");
+    };
+
+    const debounced = debounceVoid(() => {
+      if (disposed) return;
+      announce = true;
+      if (running) {
+        dirty = true;
+        return;
+      }
+      // A snapshot fetch may already be in flight outside this loop (e.g. a
+      // filter change). Join it with cancelRefetch:false, then run once more
+      // after it settles so the dirty event is never lost.
+      const hadInflight = queryClient.isFetching({ queryKey: ["usage"] }) > 0;
+      void flush();
+      // flush() reset `dirty` synchronously before its first await.
+      if (hadInflight) dirty = true;
     }, 750);
+
     let unlisten: (() => void) | undefined;
     onUsageUpdated(() => {
       debounced();
-    }).then((u) => {
-      unlisten = u;
-    });
-    return () => unlisten?.();
+    })
+      .then((u) => {
+        if (disposed) releaseUnlisten(u);
+        else unlisten = u;
+      })
+      .catch(() => {});
+
+    return () => {
+      disposed = true;
+      debounced.cancel();
+      const u = unlisten;
+      unlisten = undefined;
+      releaseUnlisten(u);
+    };
   }, [queryClient]);
 
-  // Focus auto-stop: backend emits trip://stopped → refresh list/detail and
-  // announce a human label. Never clear focusTripId: the final summary stays
-  // open (or the closed row stays selected).
+  // Keep the sidebar SYNCED stamp fresh after initial load and after every
+  // successful snapshot (watcher refresh, scan, retry) without cancelling
+  // an in-flight live-status request.
   useEffect(() => {
+    if (!snapUpdatedAt) return;
+    void invalidateNonCancelling(queryClient, { queryKey: ["live-status"] });
+  }, [snapUpdatedAt, queryClient]);
+
+  // Focus stop (manual or automatic): backend emits trip://stopped → refresh
+  // list/detail non-cancelling and announce a human label. Never clear
+  // focusTripId: the final summary stays open (or the closed row stays selected).
+  useEffect(() => {
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     onTripStopped(({ trip_id, reason }) => {
-      queryClient.invalidateQueries({ queryKey: ["trips"] });
-      queryClient.invalidateQueries({ queryKey: ["trip", trip_id] });
+      if (disposed) return;
+      void invalidateNonCancelling(queryClient, { queryKey: ["trips"] });
+      void invalidateNonCancelling(queryClient, { queryKey: ["trip", trip_id], exact: true });
       const label = stopReasonLabel(reason);
       setFocusMsg({ text: `Focus session closed — ${label}.`, tone: "info" });
       setScanMsg(`Focus session closed · ${label}`);
-    }).then((u) => {
-      unlisten = u;
-    });
-    return () => unlisten?.();
+    })
+      .then((u) => {
+        if (disposed) releaseUnlisten(u);
+        else unlisten = u;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      const u = unlisten;
+      unlisten = undefined;
+      releaseUnlisten(u);
+    };
   }, [queryClient]);
 
   const scan = async () => {
+    if (scanningRef.current) return;
+    scanningRef.current = true;
     setScanning(true);
     setScanMsg(null);
     try {
       const r = await cmdRescan();
-      setScanMsg(`${r.scanned_files.toLocaleString()} records · ${r.took_ms}ms`);
-      // Invalidate every usage observer, including the unfiltered client-stats
-      // query, so a manual scan cannot leave the dropdown showing old numbers.
-      await queryClient.invalidateQueries({ queryKey: ["usage"] });
+      // `scanned_files` is the backend's count of records/rows scanned.
+      setScanMsg(`${r.scanned_files.toLocaleString()} records scanned · ${r.took_ms}ms`);
+      // Invalidate every usage query (active + cached periods) and live-status
+      // without cancelling any in-flight Tauri fetch; if a fetch was already
+      // in flight, exactly one fresh post-rescan snapshot follows it.
+      void invalidateNonCancelling(queryClient, { queryKey: ["usage"] });
+      void invalidateNonCancelling(queryClient, { queryKey: ["live-status"] });
     } catch (e) {
       setScanMsg(`Scan failed: ${String(e)}`);
     } finally {
+      scanningRef.current = false;
       setScanning(false);
     }
   };
@@ -520,8 +731,9 @@ export default function App() {
     setFocusTripId(tripId);
   };
 
-  // Manual stop emits no backend event, so invalidate both caches here and
-  // surface the result on the Focus page itself.
+  // Stops (manual and automatic) emit backend `trip://stopped`; the listener
+  // above invalidates trips + trip detail non-cancelling, so this only needs
+  // to surface immediate status text (no duplicate scans/double fetches).
   const stopRunningTrip = async (tripId: string, name: string, fromBanner = false) => {
     setStoppingId(tripId);
     setFocusMsg(null);
@@ -534,12 +746,6 @@ export default function App() {
       if (fromBanner) setScanMsg(text);
       return;
     }
-    // Cache refresh is best-effort: the stop already succeeded, so a failed
-    // refetch must not be reported as a failed stop.
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["trips"] }),
-      queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
-    ]).catch(() => {});
     setStoppingId(null);
     const text = `Focus session closed. The final summary is ready.`;
     setFocusMsg({ text, tone: "info" });
@@ -556,8 +762,9 @@ export default function App() {
     return () => window.removeEventListener("keydown", onKey);
   }, [confirmingDeleteId]);
 
-  // Delete is user-confirmed in the row: refresh the logbook, drop the open
-  // detail when it was deleted, and let `runningTrip` update via refetch.
+  // Delete is user-confirmed in the row: clear focus + drop the deleted
+  // detail cache first, then refresh only the logbook (never refetch a
+  // deleted trip id).
   const deleteFocusTrip = async (tripId: string) => {
     setDeletingId(tripId);
     setFocusMsg(null);
@@ -571,13 +778,11 @@ export default function App() {
       });
       return;
     }
-    await Promise.all([
-      queryClient.invalidateQueries({ queryKey: ["trips"] }),
-      queryClient.invalidateQueries({ queryKey: ["trip", tripId] }),
-    ]).catch(() => {});
+    if (focusTripId === tripId) setFocusTripId(null);
+    queryClient.removeQueries({ queryKey: ["trip", tripId], exact: true });
+    await invalidateNonCancelling(queryClient, { queryKey: ["trips"] }).catch(() => {});
     setDeletingId(null);
     setConfirmingDeleteId(null);
-    if (focusTripId === tripId) setFocusTripId(null);
     setFocusMsg({ text: "Focus session deleted.", tone: "info" });
   };
 
@@ -604,14 +809,7 @@ export default function App() {
     if (presetDays === null) return;
     const expected = presetRange(presetDays);
     if (expected.since !== since || expected.until !== until) setPresetDays(null);
-  }, [since, until, presetDays, dayTick]);
-
-  // Overview bug fix: sessions arrive cost-sorted from the backend — recency-sort
-  // a copy so the "Recent Sessions" panel actually shows recent work.
-  const recentSessions = useMemo(
-    () => [...(snap?.sessions ?? [])].sort((a, b) => b.last_seen - a.last_seen),
-    [snap],
-  );
+  }, [since, until, presetDays, dayKey]);
 
   const loading = isPending && !snap;
   const snapError = isError ? (
@@ -636,6 +834,11 @@ export default function App() {
     projects: snap?.projects.length ?? 0,
     models: snap?.models.length ?? 0,
   };
+  // Make the shell inert/aria-hidden only while the first-load overlay covers
+  // it (titlebar stays interactive; overlay is rendered outside this wrapper).
+  const inertWhileLoading = loading
+    ? ({ inert: "" } as unknown as HTMLAttributes<HTMLDivElement>)
+    : undefined;
 
   // Focus-local status line: manual stops never emit a backend event, so this
   // is the only visible confirmation that the stop landed.
@@ -664,7 +867,11 @@ export default function App() {
         Skip to content
       </a>
       <Titlebar />
-      <div className="flex min-h-0 flex-1">
+      <div
+        className="flex min-h-0 flex-1"
+        {...inertWhileLoading}
+        aria-hidden={loading || undefined}
+      >
       {/* ── Cupertino telemetry rail (fixed chrome) ─────────────────────── */}
       <div
         className={cn(
@@ -747,6 +954,8 @@ export default function App() {
                     <button
                       key={n.id}
                       onClick={() => setPage(n.id)}
+                      onMouseEnter={() => prefetchPage(n.id)}
+                      onFocus={() => prefetchPage(n.id)}
                       aria-current={active ? "page" : undefined}
                       aria-label={!railExpanded ? n.label : undefined}
                       title={!railExpanded ? n.label : undefined}
@@ -904,7 +1113,6 @@ export default function App() {
 
       {/* ── Main cockpit column ────────────────────────────────────────── */}
       <main id="main-content" className="relative min-w-0 flex-1">
-        <AnimatePresence>{loading && <BootOverlay />}</AnimatePresence>
         <div className="mx-auto min-w-0 w-full max-w-[1600px] space-y-5 px-4 py-6 sm:px-6">
           {snapError}
           {/* Compact instrument header: title + client scope + time range */}
@@ -919,6 +1127,19 @@ export default function App() {
               </p>
             </div>
             <div className="flex shrink-0 flex-wrap items-center gap-2">
+              {snapPlaceholder && (
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-primary/20 bg-primary/[0.06] px-2 py-0.5 font-mono text-[9px] uppercase tracking-[0.12em] text-primary"
+                >
+                  <span
+                    className="h-1.5 w-1.5 animate-pulse rounded-full bg-primary motion-reduce:animate-none"
+                    aria-hidden="true"
+                  />
+                  Updating
+                </span>
+              )}
               <ClientFilterDropdown
                 clients={clients}
                 knownClients={knownClients}
@@ -1003,12 +1224,16 @@ export default function App() {
               {page === "overview" && (
                 <>
                   <KpiCards snap={snap} isFetching={isFetching} />
-                  <DailyChart days={snap?.daily ?? []} loading={loading} />
-                  <ModelDonut
-                    models={snap?.models ?? []}
-                    onViewDetailedMatrix={openModelsMatrix}
-                  />
-                  <Heatmap days={snap?.daily ?? []} contextDays={statsSnap?.daily ?? snap?.daily ?? []} />
+                  <Suspense fallback={<ChartFallback />}>
+                    <DailyChart days={snap?.daily ?? []} loading={loading} />
+                  </Suspense>
+                  <Suspense fallback={<ChartFallback />}>
+                    <ModelDonut
+                      models={snap?.models ?? []}
+                      onViewDetailedMatrix={openModelsMatrix}
+                    />
+                  </Suspense>
+                  <Heatmap days={snap?.daily ?? []} contextDays={contextDays} />
                   <div className="rounded-2xl border border-[#e5e5ea] bg-white shadow-[0_1px_3px_rgba(16,24,40,0.04),0_12px_32px_-16px_rgba(16,24,40,0.12)]">
                     <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#f2f2f7] px-4 py-3">
                       <h3 className="font-display text-sm font-semibold tracking-tight text-ink">
@@ -1022,7 +1247,8 @@ export default function App() {
                       </button>
                     </div>
                     <div className="p-2">
-                      <SessionsTable rows={recentSessions} loading={loading} />
+                      {/* Backend orders sessions by last_seen desc; undefined shows skeleton. */}
+                      <SessionsTable rows={snap ? snap.sessions : undefined} loading={loading} />
                     </div>
                   </div>
                 </>
@@ -1034,17 +1260,19 @@ export default function App() {
 
               {page === "models" && (
                 <div className="min-w-0 space-y-4">
-                  <ModelDonut
-                    models={snap?.models ?? []}
-                    onViewDetailedMatrix={openModelsMatrix}
-                  />
+                  <Suspense fallback={<ChartFallback />}>
+                    <ModelDonut
+                      models={snap?.models ?? []}
+                      onViewDetailedMatrix={openModelsMatrix}
+                    />
+                  </Suspense>
                   <div id="model-telemetry" className="scroll-mt-4 min-w-0">
                     <ModelTelemetryTable models={snap?.models ?? []} loading={loading} />
                   </div>
                 </div>
               )}
 
-              {page === "calendar" && <Heatmap days={snap?.daily ?? []} contextDays={statsSnap?.daily ?? snap?.daily ?? []} />}
+              {page === "calendar" && <Heatmap days={snap?.daily ?? []} contextDays={contextDays} />}
 
               {page === "usage" && (
                 <Suspense fallback={<ChartFallback />}>
@@ -1474,6 +1702,10 @@ export default function App() {
       </main>
       </div>
 
+      {/* First-load overlay sits outside the inert shell wrapper, below the
+          titlebar (z-40 vs z-50) so window controls stay usable. */}
+      <AnimatePresence>{loading && <BootOverlay />}</AnimatePresence>
+
       {tripModal && (
         <Suspense fallback={null}>
           <TripSetupModal
@@ -1483,7 +1715,7 @@ export default function App() {
             onStarted={(trip) => {
               openFocusTrip(trip.trip_id);
               setPage("trips");
-              queryClient.invalidateQueries({ queryKey: ["trips"] });
+              void invalidateNonCancelling(queryClient, { queryKey: ["trips"] });
             }}
           />
         </Suspense>
@@ -1503,6 +1735,8 @@ export default function App() {
 
 type ProjSort = "last" | "tokens" | "cost" | "sessions" | "messages";
 
+const PROJ_PAGE = 50;
+
 const PROJ_SORTS: { id: ProjSort; label: string }[] = [
   { id: "last", label: "Last Active" },
   { id: "tokens", label: "Tokens" },
@@ -1521,6 +1755,14 @@ function ProjectsView({
   const [query, setQuery] = useState("");
   const [sort, setSort] = useState<ProjSort>("last");
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [visibleCount, setVisibleCount] = useState(PROJ_PAGE);
+  const copyTimerRef = useRef<number | null>(null);
+  useEffect(
+    () => () => {
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
 
   const rows = useMemo(() => {
     const list = snap?.projects ?? [];
@@ -1551,18 +1793,27 @@ function ProjectsView({
     return sorted;
   }, [snap, query, sort]);
 
+  const visibleRows = rows.slice(0, visibleCount);
   const totalTokens = rows.reduce((a, p) => a + p.tokens, 0) || 1;
   const totalCount = (snap?.projects ?? []).length;
   const totalSessions = (snap?.projects ?? []).reduce((a, p) => a + p.sessions, 0);
   const topWorkspace = [...(snap?.projects ?? [])].sort((a, b) => b.tokens - a.tokens)[0];
   const activeSortLabel =
     PROJ_SORTS.find((s) => s.id === sort)?.label ?? "Last active";
+  const clearQuery = () => {
+    setQuery("");
+    setVisibleCount(PROJ_PAGE);
+  };
 
   const copyPath = async (p: ProjectRowDTO) => {
     try {
       await navigator.clipboard.writeText(p.workspace_key);
       setCopiedKey(p.workspace_key);
-      window.setTimeout(() => setCopiedKey((k) => (k === p.workspace_key ? null : k)), 1600);
+      if (copyTimerRef.current !== null) window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = window.setTimeout(() => {
+        copyTimerRef.current = null;
+        setCopiedKey((k) => (k === p.workspace_key ? null : k));
+      }, 1600);
     } catch {
       /* clipboard unavailable — fail silently */
     }
@@ -1596,8 +1847,8 @@ function ProjectsView({
             </p>
             <p className="tnum mt-1.5 font-mono text-[11px] leading-relaxed whitespace-nowrap text-outline">
               {rows.length === totalCount
-                ? `${totalCount.toLocaleString()} shown`
-                : `${rows.length.toLocaleString()} of ${totalCount.toLocaleString()} shown`}
+                ? `${totalCount.toLocaleString()} workspaces`
+                : `${rows.length.toLocaleString()} of ${totalCount.toLocaleString()} match`}
             </p>
           </div>
           <div className="min-w-0 border-t border-outline-variant/30 pt-4 sm:flex-[1.4] sm:border-t-0 sm:px-5 sm:pt-0">
@@ -1649,14 +1900,17 @@ function ProjectsView({
           />
           <input
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setVisibleCount(PROJ_PAGE);
+            }}
             placeholder="Filter by path, model, client…"
             aria-label="Filter workspaces"
             className="h-9 w-full rounded-lg border border-outline-variant/40 bg-surface-container-lowest py-1.5 pl-9 pr-8 text-[13px] text-on-surface shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors placeholder:text-outline hover:border-outline focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
           />
           {query && (
             <button
-              onClick={() => setQuery("")}
+              onClick={clearQuery}
               title="Clear filter"
               aria-label="Clear workspace filter"
               className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
@@ -1670,7 +1924,10 @@ function ProjectsView({
           role="status"
           aria-live="polite"
         >
-          {rows.length.toLocaleString()} shown · {activeSortLabel.toLowerCase()}
+          {visibleRows.length < rows.length
+            ? `${visibleRows.length.toLocaleString()} of ${rows.length.toLocaleString()} shown`
+            : `${rows.length.toLocaleString()} shown`}{" "}
+          · {activeSortLabel.toLowerCase()}
         </span>
         <span className="mx-0.5 hidden h-4 w-px bg-outline-variant/40 sm:inline-block" aria-hidden="true" />
         <div className="flex min-w-0 flex-wrap items-center gap-1" role="group" aria-label="Sort workspaces">
@@ -1680,7 +1937,10 @@ function ProjectsView({
           {PROJ_SORTS.map((s) => (
             <button
               key={s.id}
-              onClick={() => setSort(s.id)}
+              onClick={() => {
+                setSort(s.id);
+                setVisibleCount(PROJ_PAGE);
+              }}
               aria-pressed={sort === s.id}
               className={cn(
                 "whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none",
@@ -1711,7 +1971,7 @@ function ProjectsView({
             </p>
             {query && (
               <button
-                onClick={() => setQuery("")}
+                onClick={clearQuery}
                 className="mt-3 rounded-full border border-outline-variant/40 bg-surface-container-lowest px-3 py-1 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
               >
                 Clear filter
@@ -1767,7 +2027,7 @@ function ProjectsView({
               </tr>
             </thead>
             <tbody className="divide-y divide-outline-variant/20">
-              {rows.map((p, idx) => {
+              {visibleRows.map((p, idx) => {
                 const share = Math.max(0, Math.min(1, p.tokens / totalTokens));
                 const clients = p.clients ?? [];
                 const visibleClients = clients.slice(0, 2);
@@ -1910,6 +2170,30 @@ function ProjectsView({
             </tbody>
           </table>
           </div>
+          {visibleRows.length < rows.length && (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/30 px-5 py-3">
+              <p className="tnum font-mono text-[11px] text-outline" role="status">
+                Showing {visibleRows.length.toLocaleString()} of {rows.length.toLocaleString()}{" "}
+                workspaces
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount((c) => c + PROJ_PAGE)}
+                  className="rounded-full border border-outline-variant/40 bg-surface-container-lowest px-3 py-1 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
+                >
+                  Show {Math.min(PROJ_PAGE, rows.length - visibleRows.length)} more
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setVisibleCount(rows.length)}
+                  className="rounded-full border border-outline-variant/40 bg-surface-container-lowest px-3 py-1 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
+                >
+                  Show all
+                </button>
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>
@@ -1983,6 +2267,8 @@ function ModelInspector({ m, shareBase }: { m: ModelRowDTO; shareBase: number })
   );
 }
 
+const MODEL_PAGE = 50;
+
 function ModelTelemetryTable({
   models,
   loading,
@@ -1995,6 +2281,7 @@ function ModelTelemetryTable({
     key: "tokens",
     dir: "desc",
   });
+  const [visibleCount, setVisibleCount] = useState(MODEL_PAGE);
 
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -2030,10 +2317,18 @@ function ModelTelemetryTable({
     return sorted;
   }, [models, query, sort]);
 
-  const toggleSort = (key: ModelSort) =>
+  const visibleRows = rows.slice(0, visibleCount);
+  const clearQuery = () => {
+    setQuery("");
+    setVisibleCount(MODEL_PAGE);
+  };
+
+  const toggleSort = (key: ModelSort) => {
+    setVisibleCount(MODEL_PAGE);
     setSort((s) =>
       s.key === key ? { key, dir: s.dir === "asc" ? "desc" : "asc" } : { key, dir: key === "model" || key === "client" ? "asc" : "desc" },
     );
+  };
 
   const Th = ({
     label,
@@ -2118,14 +2413,17 @@ function ModelTelemetryTable({
             />
             <input
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => {
+                setQuery(e.target.value);
+                setVisibleCount(MODEL_PAGE);
+              }}
               placeholder="Filter by model, provider, client…"
               aria-label="Filter models"
               className="h-9 w-full rounded-lg border border-outline-variant/40 bg-surface-container-lowest py-1.5 pl-9 pr-8 text-[13px] text-on-surface shadow-[0_1px_2px_rgba(0,0,0,0.03)] transition-colors placeholder:text-outline hover:border-outline focus:border-primary focus:outline-none focus:ring-2 focus:ring-primary/20 motion-reduce:transition-none"
             />
             {query && (
               <button
-                onClick={() => setQuery("")}
+                onClick={clearQuery}
                 title="Clear filter"
                 aria-label="Clear model filter"
                 className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded-full p-1 text-on-surface-variant transition-colors hover:bg-surface-container-high hover:text-on-surface focus-visible:outline-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
@@ -2155,7 +2453,7 @@ function ModelTelemetryTable({
           </p>
           {query && (
             <button
-              onClick={() => setQuery("")}
+              onClick={clearQuery}
               className="mt-3 rounded-full border border-outline-variant/40 bg-surface-container-lowest px-3 py-1 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
             >
               Clear filter
@@ -2165,7 +2463,10 @@ function ModelTelemetryTable({
       ) : (
         <>
           <p className="sr-only" role="status" aria-live="polite">
-            {rows.length} models shown, sorted by {sort.key} {sort.dir === "asc" ? "ascending" : "descending"}
+            {visibleRows.length < rows.length
+              ? `${visibleRows.length} of ${rows.length} models shown`
+              : `${rows.length} models shown`}
+            , sorted by {sort.key} {sort.dir === "asc" ? "ascending" : "descending"}
           </p>
           <table className="w-full min-w-[820px] table-auto border-collapse text-left text-sm">
           <thead>
@@ -2187,7 +2488,7 @@ function ModelTelemetryTable({
             </tr>
           </thead>
           <tbody className="tnum divide-y divide-outline-variant/20">
-            {rows.map((m, i) => {
+            {visibleRows.map((m, i) => {
               const v = getClientVisual(m.client);
               const hit = m.cache_read / Math.max(1, m.cache_read + m.input);
               const share = Math.max(0, Math.min(1, m.tokens / shareBase));
@@ -2324,6 +2625,29 @@ function ModelTelemetryTable({
           </>
       )}
       </div>
+      {rows.length > 0 && visibleRows.length < rows.length && (
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-outline-variant/30 px-5 py-3">
+          <p className="tnum font-mono text-[11px] text-outline" role="status">
+            Showing {visibleRows.length.toLocaleString()} of {rows.length.toLocaleString()} models
+          </p>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setVisibleCount((c) => c + MODEL_PAGE)}
+              className="rounded-full border border-outline-variant/40 bg-surface-container-lowest px-3 py-1 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
+            >
+              Show {Math.min(MODEL_PAGE, rows.length - visibleRows.length)} more
+            </button>
+            <button
+              type="button"
+              onClick={() => setVisibleCount(rows.length)}
+              className="rounded-full border border-outline-variant/40 bg-surface-container-lowest px-3 py-1 text-[11px] font-medium text-on-surface transition-colors hover:bg-surface-container focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary active:scale-[0.98] motion-reduce:transition-none"
+            >
+              Show all
+            </button>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

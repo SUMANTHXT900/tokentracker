@@ -50,8 +50,8 @@ Plus: a **collapsible sidebar**, live file-watching (numbers update the moment y
 
 ## Privacy architecture
 
-- **100% local parsing** — SQLite and JSONL logs are read straight from disk. Your usage rows are never uploaded.
-- **No accounts, no analytics, no phone-home.** The only network the app ever touches is: Google Fonts (display), live pricing tables, and the GitHub Releases endpoint for update checks.
+- **100% local parsing** — SQLite and JSONL logs are read straight from disk by `tokscale-core` and cached locally. Your usage rows are never uploaded.
+- **No accounts, no analytics, no phone-home.** The only network the app ever touches is: live pricing tables and the GitHub Releases endpoint for update checks. UI fonts are bundled with the app, so no font requests are made at runtime.
 - Updates install **only** on your explicit click, and every bundle is signature-verified before install.
 
 ### Network
@@ -65,11 +65,14 @@ TokenTracker makes a small, fixed set of outbound requests. None of them carry y
 | `models.dev/api.json` | Same pricing refresh | Plain GET; no user data |
 | `github.com/SUMANTHXT900/tokentracker/releases/latest/download/latest.json` | Once at launch, and when you click **Check for updates** | Plain GET; no version or query parameters; only the `tauri-plugin-updater/<version>` User-Agent |
 | GitHub Releases asset URL from `latest.json` | Only when you click **Download** or **Install** | Request for the signed update bundle; no usage data |
-| `fonts.googleapis.com`, `fonts.gstatic.com` | Window load, for the UI typefaces | Standard font CSS/WOFF2 GETs; no user data |
 
 **Never sent:** prompts or message content, session titles, token counts, costs, model usage, workspace/project names, file paths, API keys/credentials, or any user identifier.
 
-Pricing is cached on disk for 1 hour. At launch, if the cached catalog is older than that, it is refreshed automatically — no "refresh" click needed — so an online launch starts from data at most about an hour old, comfortably inside the 3-hour target. While the app stays open, a 3-hour timer refreshes the catalog in a short-lived helper process, swaps the rebuilt catalog into the running app, and refreshes the dashboard so costs are recalculated — no restart or "refresh" click needed. Offline, the last cached catalog (which may be older) is used instead of failing. Update checks are notify-only: nothing downloads, installs, or restarts without your click. During `npm run dev` only, a local Vite bridge on `localhost:1420` serves snapshot data to the browser; it is not part of the packaged app and never leaves the machine.
+**Fonts are local:** JetBrains Mono, Outfit, and Plus Jakarta Sans (latin-subset variable WOFF2 files) are bundled into the app under `src/assets/fonts/`. No request is ever made to Google Fonts or any other font host.
+
+Pricing uses a 1-hour on-disk catalog cache and initializes lazily from that cache, so the first snapshot never waits on the network. If the cached catalog is missing or older than an hour, a background refresh runs automatically at launch (and every 3 hours while the app stays open) in a short-lived helper process; when the refreshed catalog actually changed, it is swapped into the running app and the dashboard recalculates costs — no restart or "refresh" click needed. Offline, the last cached catalog (which may be older) is used instead of failing. Update checks are notify-only: nothing downloads, installs, or restarts without your click. During `npm run dev` only, a local Vite bridge on `localhost:1420` serves snapshot data to the browser; it is not part of the packaged app and never leaves the machine.
+
+Parsed source messages are cached locally by `tokscale-core` (under `%APPDATA%\tokscale\cache` on Windows) so warm scans only re-parse changed log files. That cache, plus `trips.json` and window state, never leaves your machine.
 
 ## Tech stack
 
@@ -94,9 +97,9 @@ npm run tauri dev  # full desktop app with file watcher + IPC
 **Verify the engine:**
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml   # unit + real-home scan
-npx tsc --noEmit   # frontend types
-npm run build      # production bundle
+npm run test:rust  # cargo test --lib (backend unit tests)
+npm run typecheck  # tsc --noEmit (frontend types)
+npm run build      # typecheck + production bundle
 ```
 
 ## Releasing

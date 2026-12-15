@@ -110,7 +110,11 @@ const FALLBACK_PALETTE: Omit<ClientVisual, "id" | "label">[] = [
 
 export function getClientVisual(client: string): ClientVisual {
   const key = (client || "unknown").toLowerCase();
-  const known = KNOWN_CLIENTS[key];
+  // Own-property check: client names like "constructor" or "toString" must not
+  // resolve to Object.prototype members.
+  const known = Object.prototype.hasOwnProperty.call(KNOWN_CLIENTS, key)
+    ? KNOWN_CLIENTS[key]
+    : undefined;
   if (known) {
     return { id: client, ...known };
   }

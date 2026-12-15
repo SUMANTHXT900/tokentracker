@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useQuery } from "@tanstack/react-query";
+import { listen } from "@tauri-apps/api/event";
+import { useQuery, type QueryClient, type QueryFilters } from "@tanstack/react-query";
 
 /**
  * Frontend mirrors of backend DTOs.
@@ -174,10 +175,18 @@ export interface Filters {
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 /** Canonical filter: sorted/deduped clients, validated dates. Shared by Query keys + IPC. */
-export function normalizeFilters(f: Filters): Filters {
-  const clients = [...new Set((f.clients ?? []).map((c) => c.trim()).filter(Boolean))].sort();
-  let since = f.since?.trim() || null;
-  let until = f.until?.trim() || null;
+export function normalizeFilters(f: Partial<Filters> | null | undefined): Filters {
+  const rawClients = Array.isArray(f?.clients) ? f.clients : [];
+  const clients = [
+    ...new Set(
+      rawClients
+        .filter((c): c is string => typeof c === "string")
+        .map((c) => c.trim())
+        .filter(Boolean),
+    ),
+  ].sort();
+  let since = typeof f?.since === "string" ? f.since.trim() || null : null;
+  let until = typeof f?.until === "string" ? f.until.trim() || null : null;
   if (since && !DATE_RE.test(since)) since = null;
   if (until && !DATE_RE.test(until)) until = null;
   if (since && until && since > until) {
@@ -194,26 +203,48 @@ export function filterKey(f: Filters): [string, string, string | null, string | 
   return ["usage", n.clients.join(","), n.since, n.until];
 }
 
-/** Trailing-edge debounce for watcher invalidations (750ms). */
-export function debounceVoid(fn: () => void, ms: number): () => void {
-  let t = 0;
-  return () => {
-    window.clearTimeout(t);
-    t = window.setTimeout(fn, ms);
-  };
+/**
+ * Invalidate matching queries without cancelling in-flight Tauri fetches.
+ * If a matching query was already fetching (possibly with pre-mutation data),
+ * schedule exactly one follow-up refetch once that fetch settles.
+ */
+export function invalidateNonCancelling(
+  queryClient: QueryClient,
+  filters: QueryFilters,
+): Promise<void> {
+  const hadInflight = queryClient.isFetching(filters) > 0;
+  const first = queryClient.invalidateQueries(filters, { cancelRefetch: false });
+  if (!hadInflight) return first;
+  return first
+    .then(() => queryClient.invalidateQueries(filters, { cancelRefetch: false }))
+    .catch(() => {});
 }
 
-const EMPTY_SNAPSHOT: UsageSnapshotDTO = {
-  rows: [],
-  daily: [],
-  models: [],
-  sessions: [],
-  projects: [],
-  total_tokens: 0,
-  total_cost: 0,
-  total_messages: 0,
-  clients: [],
-};
+export interface DebouncedVoid {
+  (): void;
+  /** Permanently cancel any pending invocation (safe to call in effect cleanup). */
+  cancel(): void;
+}
+
+/** Trailing-edge debounce for watcher invalidations (750ms). */
+export function debounceVoid(fn: () => void, ms: number): DebouncedVoid {
+  let t = 0;
+  let cancelled = false;
+  const debounced = (() => {
+    if (cancelled) return;
+    window.clearTimeout(t);
+    t = window.setTimeout(() => {
+      t = 0;
+      if (!cancelled) fn();
+    }, ms);
+  }) as DebouncedVoid;
+  debounced.cancel = () => {
+    cancelled = true;
+    window.clearTimeout(t);
+    t = 0;
+  };
+  return debounced;
+}
 
 function hasTauriIpc(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -222,8 +253,6 @@ function hasTauriIpc(): boolean {
 export async function cmdSnapshot(f: Filters): Promise<UsageSnapshotDTO> {
   const n = normalizeFilters(f);
   if (hasTauriIpc()) {
-    // Throw on IPC failure: caching EMPTY_SNAPSHOT as success renders
-    // "zero usage" and suppresses retry/error UI.
     return invoke<UsageSnapshotDTO>("get_usage_snapshot", {
       clients: n.clients.length > 0 ? n.clients : null,
       since: n.since,
@@ -231,26 +260,19 @@ export async function cmdSnapshot(f: Filters): Promise<UsageSnapshotDTO> {
     });
   }
 
-  // Browser dev mode: fetch real tokscale-core snapshot from Vite bridge
-  try {
-    const n2 = normalizeFilters(f);
-    const params = new URLSearchParams();
-    if (n2.clients.length > 0) params.set("clients", n2.clients.join(","));
-    if (n2.since) params.set("since", n2.since);
-    if (n2.until) params.set("until", n2.until);
-    const qs = params.toString();
-    const res = await fetch(`/__tokentracker/snapshot${qs ? `?${qs}` : ""}`);
-    if (res.ok) {
-      return (await res.json()) as UsageSnapshotDTO;
-    }
+  // Browser dev mode: fetch real tokscale-core snapshot from Vite bridge.
+  // Failures (including file:// preview with no bridge) throw so callers
+  // surface an error instead of faking zero usage.
+  const params = new URLSearchParams();
+  if (n.clients.length > 0) params.set("clients", n.clients.join(","));
+  if (n.since) params.set("since", n.since);
+  if (n.until) params.set("until", n.until);
+  const qs = params.toString();
+  const res = await fetch(`/__tokentracker/snapshot${qs ? `?${qs}` : ""}`);
+  if (!res.ok) {
     throw new Error(`snapshot HTTP ${res.status}`);
-  } catch (e) {
-    // Browser with no bridge (file:// preview): surface error, don't fake zeros.
-    if (!hasTauriIpc() && typeof window !== "undefined" && window.location.protocol === "file:") {
-      return EMPTY_SNAPSHOT;
-    }
-    throw e;
   }
+  return (await res.json()) as UsageSnapshotDTO;
 }
 
 export async function cmdRescan(): Promise<RescanResultDTO> {
@@ -312,11 +334,12 @@ export async function cmdDeleteTrip(tripId: string): Promise<DeletedTripDTO> {
 
 export async function onUsageUpdated(cb: (payload?: unknown) => void): Promise<() => void> {
   try {
-    const { listen } = await import("@tauri-apps/api/event");
-    const unlisten = await listen<unknown>("usage://updated", (e) => {
+    // Static import: @tauri-apps/api/window already pulls in the event module,
+    // and keeping this static avoids a dynamic-import build warning. Outside
+    // Tauri `listen` rejects and callers get a harmless no-op unsubscribe.
+    return await listen<unknown>("usage://updated", (e) => {
       cb(e.payload);
     });
-    return unlisten;
   } catch {
     return () => {};
   }
@@ -326,28 +349,33 @@ export async function onTripStopped(
   cb: (info: { trip_id: string; reason: string }) => void,
 ): Promise<() => void> {
   try {
-    const { listen } = await import("@tauri-apps/api/event");
-    const unlisten = await listen<{ trip_id: string; reason: string }>("trip://stopped", (e) => {
+    return await listen<{ trip_id: string; reason: string }>("trip://stopped", (e) => {
       cb(e.payload);
     });
-    return unlisten;
   } catch {
     return () => {};
   }
 }
 
-export function useSnapshot(f: Filters) {
+export function useSnapshot(f: Filters, options?: { enabled?: boolean }) {
   const n = normalizeFilters(f);
   return useQuery({
     queryKey: filterKey(n),
     queryFn: () => cmdSnapshot(n),
+    enabled: options?.enabled ?? true,
     staleTime: 15_000,
     gcTime: 10 * 60_000,
+    // Keep previous data visible while a new filter/range loads; callers
+    // inspect `isPlaceholderData` to label it as stale/syncing.
     placeholderData: (prev) => prev,
     refetchOnWindowFocus: false,
-    refetchOnMount: false,
+    // Refetch stale/invalidated cached snapshots when a view mounts (e.g.
+    // UsageDetail periods after watcher invalidations while unmounted).
+    refetchOnMount: true,
     structuralSharing: true,
-    retry: 1,
+    // A snapshot failure may mean a slow scan; never auto-rerun it. The UI
+    // exposes a manual Retry instead.
+    retry: false,
   });
 }
 
@@ -363,19 +391,18 @@ export function useLiveStatus() {
   });
 }
 
-export function useTrips() {
+export function useTrips(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ["trips"],
     queryFn: cmdListTrips,
+    enabled: options?.enabled ?? true,
     staleTime: 10_000,
     gcTime: 5 * 60_000,
     placeholderData: (prev) => prev,
     refetchOnWindowFocus: false,
     retry: 1,
-    // Keep the live session / logbook fresh while a session is running.
-    // Poll is scoped: the shell enables this hook only on trips-adjacent pages
-    // via `enabled` in callers; 15s is the liveness fallback, watcher events
-    // are the primary freshness signal.
+    // Poll only while a live session exists; watcher/stop events are the
+    // primary freshness signal and callers can disable the hook entirely.
     refetchInterval: (query) => {
       const trips = query.state.data;
       return trips?.some((t) => t.active || !t.stopped_at) ? 15_000 : false;
@@ -390,8 +417,10 @@ export function useTripDetail(tripId: string | null, live: boolean) {
     enabled: !!tripId,
     staleTime: 10_000,
     gcTime: 5 * 60_000,
-    placeholderData: (prev) => prev,
+    // No placeholderData: never flash another trip's detail while loading this id.
     refetchOnWindowFocus: false,
+    // Refetch an invalidated/stale cached detail when a trip view remounts.
+    refetchOnMount: true,
     retry: 1,
     refetchInterval: live ? 15_000 : false,
   });

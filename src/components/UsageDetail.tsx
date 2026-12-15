@@ -31,6 +31,7 @@ import {
   TerminalWindow,
   TrendDown,
   TrendUp,
+  WarningCircle,
   X,
 } from "@phosphor-icons/react";
 import {
@@ -46,6 +47,7 @@ import { getClientVisual } from "../lib/client-color";
 import {
   fmtCost,
   fmtCostPrecise,
+  fmtInt,
   fmtPct,
   fmtTokens,
   splitTokens,
@@ -116,6 +118,60 @@ function rangeFor(period: PeriodId, now = new Date()): PeriodRange {
     prevUntil: ymd(prevEnd),
     days,
   };
+}
+
+/**
+ * Local day key that advances at local midnight (and on wake/focus) so the
+ * period windows recompute when the app stays open across a day boundary.
+ */
+function useLocalDayKey(): string {
+  const [today, setToday] = useState(() => ymd(new Date()));
+  useEffect(() => {
+    let timer = 0;
+    const refresh = () =>
+      setToday((prev) => {
+        const cur = ymd(new Date());
+        return prev === cur ? prev : cur;
+      });
+    const schedule = () => {
+      const now = new Date();
+      const next = new Date(
+        now.getFullYear(),
+        now.getMonth(),
+        now.getDate() + 1,
+        0,
+        0,
+        0,
+        50,
+      );
+      timer = window.setTimeout(
+        () => {
+          refresh();
+          schedule();
+        },
+        Math.max(1000, next.getTime() - now.getTime()),
+      );
+    };
+    schedule();
+    document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+    };
+  }, []);
+  return today;
+}
+
+function queryErrorMessage(e: unknown): string {
+  if (e instanceof Error && e.message) return e.message;
+  if (typeof e === "string" && e.trim()) return e;
+  if (e && typeof e === "object" && "message" in e) {
+    const message = (e as { message?: unknown }).message;
+    if (typeof message === "string" && message.trim()) return message;
+  }
+  return "Couldn’t load usage for this period.";
 }
 
 function parseYmd(s: string): Date | null {
@@ -215,6 +271,41 @@ function useCountUp(target: number, duration = 900): number {
   }, [target, duration, reduceMotion]);
 
   return value;
+}
+
+/** Leaf-only count-up: only this numeric text re-renders on each rAF tick. */
+function AnimatedHeroNumber({
+  target,
+  unit,
+  format,
+}: {
+  target: number;
+  unit: string;
+  format: (n: number) => string;
+}) {
+  const animated = useCountUp(target);
+  const value = format(animated);
+  return (
+    <p className="tnum mt-2 flex items-baseline gap-1.5 font-mono text-[27px] font-semibold leading-none tracking-tight text-ink">
+      <span className="truncate" title={value}>
+        {value}
+      </span>
+      <span className="shrink-0 text-[12px] font-medium text-ink-3">{unit}</span>
+    </p>
+  );
+}
+
+function AnimatedTokensValue({ target }: { target: number }) {
+  const animated = useCountUp(target);
+  const tok = splitTokens(animated);
+  return (
+    <p className="tnum mt-2 flex items-baseline gap-1.5 font-mono text-[27px] font-semibold leading-none tracking-tight text-ink">
+      <span className="truncate" title={tok.num}>
+        {tok.num}
+      </span>
+      <span className="shrink-0 text-[12px] font-medium text-ink-3">{tok.unit}</span>
+    </p>
+  );
 }
 
 /* ── small building blocks ─────────────────────────────────────────────── */
@@ -349,6 +440,8 @@ function SortTh({
 
 type ModelSortKey = "model" | "messages" | "tokens" | "cost" | "share";
 
+const MODEL_PAGE_SIZE = 50;
+
 function modelDir(key: ModelSortKey): "asc" | "desc" {
   return key === "model" ? "asc" : "desc";
 }
@@ -365,6 +458,7 @@ function ModelBreakdown({
     key: "tokens",
     dir: "desc",
   });
+  const [visibleCount, setVisibleCount] = useState(MODEL_PAGE_SIZE);
 
   const list = useMemo(() => models ?? [], [models]);
   const total = useMemo(() => list.reduce((a, m) => a + m.tokens, 0), [list]);
@@ -392,6 +486,13 @@ function ModelBreakdown({
       }
     });
   }, [list, query, sort]);
+
+  // Reset the incremental window whenever the underlying result changes.
+  useEffect(() => {
+    setVisibleCount(MODEL_PAGE_SIZE);
+  }, [list, query, sort]);
+
+  const visibleRows = rows.slice(0, visibleCount);
 
   const onSort = (k: string) =>
     setSort((s) =>
@@ -459,9 +560,10 @@ function ModelBreakdown({
           }
         />
       ) : (
+        <>
         <div className="overflow-x-auto">
           <p className="sr-only" role="status" aria-live="polite">
-            {rows.length} models shown, sorted by {sort.key} {sort.dir === "asc" ? "ascending" : "descending"}
+            {visibleRows.length} of {rows.length} models shown, sorted by {sort.key} {sort.dir === "asc" ? "ascending" : "descending"}
           </p>
           <table className="w-full min-w-[660px] border-collapse text-left text-sm">
             <thead>
@@ -486,12 +588,12 @@ function ModelBreakdown({
               </tr>
             </thead>
             <tbody className="tnum divide-y divide-hairline/70">
-              {rows.map((m, i) => {
+              {visibleRows.map((m, i) => {
                 const v = getClientVisual(m.client);
                 const share = total > 0 ? m.tokens / total : 0;
                 return (
                   <tr
-                    key={`${m.client}-${m.model}-${m.provider}-${i}`}
+                    key={`${m.client}:${m.model}:${m.provider}`}
                     className="align-middle transition-colors hover:bg-tray/60 motion-reduce:transition-none"
                   >
                     <td className="whitespace-nowrap px-3 py-2.5 pl-4 font-mono text-[11px] text-ink-3">
@@ -561,6 +663,28 @@ function ModelBreakdown({
             </tbody>
           </table>
         </div>
+        {rows.length > visibleCount && (
+          <div className="flex flex-wrap items-center justify-between gap-3 border-t border-hairline px-4 py-2.5 sm:px-5">
+            <span className="tnum font-mono text-[11px] text-ink-3">
+              Showing {visibleRows.length} of {rows.length} model rows
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                setVisibleCount((c) => Math.min(rows.length, c + MODEL_PAGE_SIZE))
+              }
+              className={cn(
+                "rounded-full border border-hairline bg-card px-3.5 py-1 text-[11px] font-medium text-ink-2 hover:border-primary/30 hover:text-primary",
+                EASE,
+                PRESS,
+                FOCUS,
+              )}
+            >
+              Show {Math.min(MODEL_PAGE_SIZE, rows.length - visibleCount)} more
+            </button>
+          </div>
+        )}
+        </>
       )}
     </Plate>
   );
@@ -725,6 +849,16 @@ function TopSessions({
     return [...m.entries()].sort((a, b) => b[1] - a[1]);
   }, [list]);
 
+  // If the selected client disappears from the new period's data, fall back to
+  // "all" instead of showing a stale empty "No sessions for this client" state.
+  const effectiveClientFilter =
+    clientFilter === "all" || clientCounts.some(([c]) => c === clientFilter)
+      ? clientFilter
+      : "all";
+  useEffect(() => {
+    if (effectiveClientFilter !== clientFilter) setClientFilter(effectiveClientFilter);
+  }, [effectiveClientFilter, clientFilter]);
+
   const onSort = (k: string) =>
     setSort((s) =>
       s.key === k
@@ -734,7 +868,9 @@ function TopSessions({
 
   const rows = useMemo(() => {
     const filtered =
-      clientFilter === "all" ? list : list.filter((s) => s.client === clientFilter);
+      effectiveClientFilter === "all"
+        ? list
+        : list.filter((s) => s.client === effectiveClientFilter);
     const mult = sort.dir === "asc" ? 1 : -1;
     return [...filtered]
       .sort((a, b) =>
@@ -745,7 +881,7 @@ function TopSessions({
             : (a.tokens - b.tokens) * mult,
       )
       .slice(0, 8);
-  }, [list, clientFilter, sort]);
+  }, [list, effectiveClientFilter, sort]);
 
   return (
     <Plate>
@@ -802,13 +938,13 @@ function TopSessions({
             <button
               type="button"
               onClick={() => setClientFilter("all")}
-              aria-pressed={clientFilter === "all"}
+              aria-pressed={effectiveClientFilter === "all"}
               className={cn(
                 "whitespace-nowrap rounded-full border px-2.5 py-1 text-[11px]",
                 EASE,
                 PRESS,
                 FOCUS,
-                clientFilter === "all"
+                effectiveClientFilter === "all"
                   ? "border-primary/25 bg-primary/[0.08] font-medium text-primary"
                   : "border-transparent text-ink-2 hover:bg-tray hover:text-ink",
               )}
@@ -817,7 +953,7 @@ function TopSessions({
             </button>
             {clientCounts.map(([c, n]) => {
               const v = getClientVisual(c);
-              const on = clientFilter === c;
+              const on = effectiveClientFilter === c;
               return (
                 <button
                   key={c}
@@ -887,12 +1023,23 @@ function TopSessions({
                           {String(i + 1).padStart(2, "0")}
                         </td>
                         <td className="max-w-[320px] px-3 py-2.5">
-                          <button
-                            type="button"
+                          {/* TooltipCard renders a div wrapper (and portals its
+                              bubble), so the clickable row uses a focusable
+                              div with button semantics instead of nesting a div
+                              inside a <button> (invalid HTML). */}
+                          <div
+                            role="button"
+                            tabIndex={0}
                             onClick={() => setPage("sessions")}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" || e.key === " ") {
+                                e.preventDefault();
+                                setPage("sessions");
+                              }
+                            }}
                             title="Open the Sessions ledger"
                             aria-label={`Open the Sessions page — ${title ?? s.session_id}`}
-                            className="group block max-w-full rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
+                            className="group block max-w-full cursor-pointer rounded-md text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
                           >
                             <TooltipCard
                               content={title ?? s.session_id}
@@ -928,10 +1075,10 @@ function TopSessions({
                                 </span>
                               </TooltipCard>
                             </span>
-                          </button>
+                          </div>
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12px] text-ink-2">
-                          {s.messages.toLocaleString()}
+                          {fmtInt(s.messages)}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5 text-right font-mono text-[12px] font-semibold text-ink">
                           {fmtTokens(s.tokens)}
@@ -959,7 +1106,13 @@ function TopSessions({
 
 export default function UsageDetail({ clients }: { clients: string[] }) {
   const [period, setPeriod] = useState<PeriodId>("today");
-  const range = useMemo(() => rangeFor(period), [period]);
+  // Recompute the period range when the local day changes while the app is
+  // left open (midnight timer + wake/focus refresh), not only on period click.
+  const dayKey = useLocalDayKey();
+  const range = useMemo(
+    () => rangeFor(period, parseYmd(dayKey) ?? new Date()),
+    [period, dayKey],
+  );
 
   const current = useSnapshot({ clients, since: range.since, until: range.until });
   const previous = useSnapshot({
@@ -974,20 +1127,14 @@ export default function UsageDetail({ clients }: { clients: string[] }) {
   // the new period's numbers (or compare it against a still-loading previous).
   const loading = !snap || current.isPlaceholderData;
   const previousReady = !!prev && !previous.isPlaceholderData && !previous.isError;
-  const comparisonLoading = loading || !previousReady;
+  const comparisonLoading = loading || (!previousReady && !previous.isError);
 
-  const tokens = snap?.total_tokens ?? 0;
-  const cost = snap?.total_cost ?? 0;
-  const messages = snap?.total_messages ?? 0;
-  const modelsCount = snap?.models.length ?? 0;
+  const tokens = typeof snap?.total_tokens === "number" && Number.isFinite(snap.total_tokens) ? snap.total_tokens : 0;
+  const cost = typeof snap?.total_cost === "number" && Number.isFinite(snap.total_cost) ? snap.total_cost : 0;
+  const messages = typeof snap?.total_messages === "number" && Number.isFinite(snap.total_messages) ? snap.total_messages : 0;
+  const modelsCount = snap?.models?.length ?? 0;
   const sessions = snap?.sessions ?? [];
   const sessionsCount = sessions.length;
-
-  const aTokens = useCountUp(tokens);
-  const aCost = useCountUp(cost);
-  const aMessages = useCountUp(messages);
-  const aModels = useCountUp(modelsCount);
-  const aSessions = useCountUp(sessionsCount);
 
   const spec = periodSpec(period);
   const rangeLabel = prettyRange(range.since, range.until);
@@ -1023,25 +1170,77 @@ export default function UsageDetail({ clients }: { clients: string[] }) {
     { label: "tokens", delta: computeDelta(tokens, prev?.total_tokens ?? 0) },
     { label: "cost", delta: computeDelta(cost, prev?.total_cost ?? 0) },
     { label: "messages", delta: computeDelta(messages, prev?.total_messages ?? 0) },
-    { label: "sessions", delta: computeDelta(sessionsCount, prev?.sessions.length ?? 0) },
-    { label: "models", delta: computeDelta(modelsCount, prev?.models.length ?? 0) },
+    { label: "sessions", delta: computeDelta(sessionsCount, prev?.sessions?.length ?? 0) },
+    { label: "models", delta: computeDelta(modelsCount, prev?.models?.length ?? 0) },
   ];
 
-  const tok = splitTokens(aTokens);
   const freePeriod = cost <= 0 && tokens > 0;
-  const costValue =
-    freePeriod ? "Free" : cost > 0 && cost < 0.01 ? fmtCostPrecise(aCost) : fmtCost(aCost);
   const avgCostLabel =
     avgCost > 0 && avgCost < 0.01 ? fmtCostPrecise(avgCost) : fmtCost(avgCost);
   const costUnit = freePeriod ? "" : "USD";
   const syncing = (current.isFetching || previous.isFetching) && !loading;
+
+  // Explicit query-error state (current period failed): never leave the page
+  // on an infinite skeleton because placeholder data keeps `loading` true.
+  if (current.isError) {
+    const retrying = current.isFetching;
+    return (
+      <div className="space-y-4">
+        <Plate>
+          <div className="p-5 sm:p-6">
+            <div
+              role="alert"
+              className="rounded-2xl border border-red-200 bg-red-50/80 px-4 py-4 text-red-800"
+            >
+              <div className="flex items-start gap-2.5">
+                <WarningCircle
+                  size={18}
+                  weight="light"
+                  className="mt-0.5 shrink-0"
+                  aria-hidden="true"
+                />
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold">Couldn’t load usage for this period</p>
+                  <p className="mt-1 break-words text-xs leading-relaxed text-red-700">
+                    {queryErrorMessage(current.error)}
+                  </p>
+                </div>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void current.refetch();
+                    if (previous.isError) void previous.refetch();
+                  }}
+                  disabled={retrying}
+                  aria-busy={retrying}
+                  className={cn(
+                    "inline-flex min-h-[34px] items-center gap-1.5 rounded-full bg-primary px-4 py-1.5 text-xs font-semibold text-white hover:bg-primary/90 disabled:cursor-wait disabled:opacity-50",
+                    EASE,
+                    PRESS,
+                    FOCUS,
+                  )}
+                >
+                  {retrying ? "Retrying…" : "Retry"}
+                </button>
+                <span className="font-mono text-[11px] text-red-700/80">
+                  {spec.label} · {rangeLabel}
+                </span>
+              </div>
+            </div>
+          </div>
+        </Plate>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">
       <p className="sr-only" role="status" aria-live="polite">
         {loading
           ? `Loading usage for ${rangeLabel}`
-          : `${spec.label} · ${rangeLabel}: ${fmtTokens(tokens)} tokens, ${fmtCost(cost)}, ${messages.toLocaleString()} messages across ${sessionsCount} sessions and ${modelsCount} models.`}
+          : `${spec.label} · ${rangeLabel}: ${fmtTokens(tokens)} tokens, ${fmtCost(cost)}, ${fmtInt(messages)} messages across ${sessionsCount} sessions and ${modelsCount} models.`}
       </p>
 
       {/* Period command bar — the segmented scope control is the protagonist. */}
@@ -1134,37 +1333,62 @@ export default function UsageDetail({ clients }: { clients: string[] }) {
                 {
                   label: "Tokens",
                   icon: <Database size={13} weight="bold" />,
-                  value: tok.num,
-                  unit: tok.unit,
+                  figure: <AnimatedTokensValue target={tokens} />,
                   sub: sessionsCount > 0 ? `${fmtTokens(avgTokens)} avg / session` : "no sessions",
                 },
                 {
                   label: "Cost",
                   icon: <CurrencyDollar size={13} weight="bold" />,
-                  value: costValue,
-                  unit: costUnit,
+                  figure: (
+                    <AnimatedHeroNumber
+                      target={cost}
+                      unit={costUnit}
+                      format={(n) =>
+                        freePeriod
+                          ? "Free"
+                          : cost > 0 && cost < 0.01
+                            ? fmtCostPrecise(n)
+                            : fmtCost(n)
+                      }
+                    />
+                  ),
                   sub: sessionsCount > 0 ? `${avgCostLabel} avg / session` : "no sessions",
                 },
                 {
                   label: "Messages",
                   icon: <Chats size={13} weight="bold" />,
-                  value: Math.round(aMessages).toLocaleString(),
-                  unit: "msgs",
-                  sub: sessionsCount > 0 ? `${Math.round(avgMessages).toLocaleString()} avg / session` : "no sessions",
+                  figure: (
+                    <AnimatedHeroNumber
+                      target={messages}
+                      unit="msgs"
+                      format={(n) => fmtInt(Math.round(n))}
+                    />
+                  ),
+                  sub: sessionsCount > 0 ? `${fmtInt(Math.round(avgMessages))} avg / session` : "no sessions",
                 },
                 {
                   label: "Models",
                   icon: <Cube size={13} weight="bold" />,
-                  value: Math.round(aModels).toLocaleString(),
-                  unit: "active",
+                  figure: (
+                    <AnimatedHeroNumber
+                      target={modelsCount}
+                      unit="active"
+                      format={(n) => fmtInt(Math.round(n))}
+                    />
+                  ),
                   sub: topModel ? `top ${topModel.model} · by tokens` : "none recorded",
                 },
                 {
                   label: "Sessions",
                   icon: <TerminalWindow size={13} weight="bold" />,
-                  value: Math.round(aSessions).toLocaleString(),
-                  unit: "streams",
-                  sub: `${snap?.clients.length ?? 0} client${(snap?.clients.length ?? 0) === 1 ? "" : "s"} active`,
+                  figure: (
+                    <AnimatedHeroNumber
+                      target={sessionsCount}
+                      unit="streams"
+                      format={(n) => fmtInt(Math.round(n))}
+                    />
+                  ),
+                  sub: `${fmtInt(snap?.clients?.length ?? 0)} client${(snap?.clients?.length ?? 0) === 1 ? "" : "s"} active`,
                 },
               ].map((f) => (
                 <div key={f.label} className="min-w-0">
@@ -1174,12 +1398,7 @@ export default function UsageDetail({ clients }: { clients: string[] }) {
                     </span>
                     {f.label}
                   </p>
-                  <p className="tnum mt-2 flex items-baseline gap-1.5 font-mono text-[27px] font-semibold leading-none tracking-tight text-ink">
-                    <span className="truncate" title={String(f.value)}>
-                      {f.value}
-                    </span>
-                    <span className="shrink-0 text-[12px] font-medium text-ink-3">{f.unit}</span>
-                  </p>
+                  {f.figure}
                   <p className="tnum mt-2 truncate font-mono text-[11px] text-ink-3" title={f.sub}>
                     {f.sub}
                   </p>
@@ -1206,7 +1425,25 @@ export default function UsageDetail({ clients }: { clients: string[] }) {
           <span className="font-mono text-[10px] uppercase tracking-[0.18em] text-ink-3">
             vs {spec.compare}
           </span>
-          {comparisonLoading ? (
+          {previous.isError ? (
+            <span className="inline-flex items-center gap-2 text-[11px] text-red-600">
+              Comparison unavailable
+              <button
+                type="button"
+                onClick={() => void previous.refetch()}
+                disabled={previous.isFetching}
+                aria-busy={previous.isFetching}
+                className={cn(
+                  "rounded-full border border-red-300 bg-white px-2.5 py-0.5 text-[10px] font-medium text-red-700 hover:border-red-400 disabled:cursor-wait disabled:opacity-50",
+                  EASE,
+                  PRESS,
+                  FOCUS,
+                )}
+              >
+                {previous.isFetching ? "Retrying…" : "Retry"}
+              </button>
+            </span>
+          ) : comparisonLoading ? (
             <div className="skeleton h-4 w-64 rounded" aria-hidden="true" aria-label="Loading comparison" />
           ) : (
             deltas.map((d) => (

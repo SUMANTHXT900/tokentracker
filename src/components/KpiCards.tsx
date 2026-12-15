@@ -1,8 +1,16 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import { CurrencyDollar, Database, Flame, TerminalWindow } from "@phosphor-icons/react";
 import type { DailyDTO, UsageSnapshotDTO } from "../lib/tauri";
-import { fmtCost, fmtCostPrecise, fmtPct, fmtTokens, splitTokens } from "../lib/format";
+import {
+  fmtCost,
+  fmtCostPrecise,
+  fmtInt,
+  fmtPct,
+  fmtTokens,
+  isActiveDay,
+  splitTokens,
+} from "../lib/format";
 import { getClientVisual } from "../lib/client-color";
 import { cn } from "../lib/cn";
 import TooltipCard from "./TooltipCard";
@@ -132,7 +140,7 @@ function fmtSpend(n: number): string {
   return n > 0 && n < 0.01 ? fmtCostPrecise(n) : fmtCost(n);
 }
 
-function HeroFigure({
+const HeroFigure = memo(function HeroFigure({
   num,
   fraction,
   unit,
@@ -170,7 +178,7 @@ function HeroFigure({
       {badge}
     </div>
   );
-}
+});
 
 function Card({
   index,
@@ -217,98 +225,26 @@ function Card({
   );
 }
 
-export default function KpiCards({
-  snap,
+const MemoCard = memo(Card);
+
+/**
+ * Count-up leaves: each rAF loop owns only its own numeric figure, so an
+ * animation tick never re-renders the whole KPI strip or its aggregates.
+ */
+const AnimatedCost = memo(function AnimatedCost({
+  targetCost,
+  freeSpend,
   isFetching,
 }: {
-  snap?: UsageSnapshotDTO;
+  targetCost: number;
+  freeSpend: boolean;
   isFetching?: boolean;
 }) {
   const reduceMotion = useReducedMotion() ?? false;
-  // The selected range lives in the app store; reading it keeps the strip and
-  // denominator tied to the filter without changing this component's props.
-  const rangeSince = useStore((s) => s.since);
-  const rangeUntil = useStore((s) => s.until);
-  // All hooks run before the `if (!snap)` return (Rules of Hooks). Targets
-  // use double optional-chaining: `snap?.sessions.length` would still throw
-  // when snap exists but sessions is undefined.
-  const totalCostTarget =
-    typeof snap?.total_cost === "number" && Number.isFinite(snap.total_cost)
-      ? snap.total_cost
-      : 0;
-  const totalTokensTarget =
-    typeof snap?.total_tokens === "number" && Number.isFinite(snap.total_tokens)
-      ? snap.total_tokens
-      : 0;
-  const sessionsTarget = snap?.sessions?.length ?? 0;
-  const messagesTarget =
-    typeof snap?.total_messages === "number" && Number.isFinite(snap.total_messages)
-      ? snap.total_messages
-      : 0;
-  const activeDaysTarget = snap?.daily?.filter((d) => (d?.tokens ?? 0) > 0).length ?? 0;
-  const animatedCost = useCountUp(totalCostTarget);
-  const animatedTokens = useCountUp(totalTokensTarget);
-  const animatedSessions = useCountUp(sessionsTarget);
-  const animatedMessages = useCountUp(messagesTarget);
-  const animatedActiveDays = useCountUp(activeDaysTarget);
-
-  if (!snap) return <Skeleton />;
-
-  // ── Data logic ──
-  // Defensive array defaults: a partial backend payload must render zeros,
-  // never throw (thrown render errors blank the whole app).
-  const daily: DailyDTO[] = Array.isArray(snap.daily) ? snap.daily : [];
-  const models = Array.isArray(snap.models) ? snap.models : [];
-  const sessions = Array.isArray(snap.sessions) ? snap.sessions : [];
-  const projects = Array.isArray(snap.projects) ? snap.projects : [];
-  const totalCost = toFiniteTotal(snap.total_cost);
-  const totalTokens = toFiniteTotal(snap.total_tokens);
-  const totalMessages = toFiniteTotal(snap.total_messages);
-  const sortedDaily = [...daily].sort((a, b) => (a.date < b.date ? -1 : 1));
-  const activeDays = sortedDaily.filter((d) => (d?.tokens ?? 0) > 0).length;
-  const avgPerDay = activeDays > 0 ? totalCost / activeDays : 0;
-  const peak = sortedDaily.reduce<DailyDTO | null>(
-    (best, d) => (!best || (d?.cost ?? 0) > (best?.cost ?? 0) ? d : best),
-    null,
-  );
-
-  const cacheRead = models.reduce((a, m) => a + (m?.cache_read ?? 0), 0);
-  const cacheWrite = models.reduce((a, m) => a + (m?.cache_write ?? 0), 0);
-  const plainInput = models.reduce((a, m) => a + (m?.input ?? 0), 0);
-  const cacheDenom = cacheRead + plainInput;
-  const cacheHit = cacheDenom > 0 ? cacheRead / cacheDenom : 0;
-
-  // Five additive buckets: plain input, output, cache read, cache write,
-  // reasoning. Cache is listed separately so nothing is double-counted.
-  const totalIn = plainInput;
-  const totalOut = models.reduce((a, m) => a + (m?.output ?? 0), 0);
-  const totalReasoning = models.reduce((a, m) => a + (m?.reasoning ?? 0), 0);
-
-  const realProjectsCount = projects.filter(
-    (p) =>
-      !!p?.workspace_key &&
-      p.workspace_key !== "(unknown)" &&
-      p.workspace_label !== "(unknown)" &&
-      ((p?.sessions ?? 0) > 0 || (p?.tokens ?? 0) > 0),
-  ).length;
-  // Session averages use the session population, not global totals: the
-  // backend totals include recovery-floor rows that intentionally have no
-  // session entry, so total/session would be inflated.
-  const sessionTokens = sessions.reduce((a, s) => a + s.tokens, 0);
-  const sessionCost = sessions.reduce((a, s) => a + (s.cost ?? 0), 0);
-  const avgTokensPerSession = sessions.length > 0 ? sessionTokens / sessions.length : 0;
-  const avgCostPerSession = sessions.length > 0 ? sessionCost / sessions.length : 0;
-  const freeSpend = totalCost <= 0 && totalTokens > 0;
-
-  const tok = splitTokens(reduceMotion ? totalTokens : animatedTokens);
-  const unitWord = UNIT_WORD[tok.unit] ?? "Tokens";
-  const sessionLabel = Math.round(reduceMotion ? sessions.length : animatedSessions).toLocaleString();
-  const activeLabel = Math.round(reduceMotion ? activeDays : animatedActiveDays);
-  const msgLabel = Math.round(reduceMotion ? totalMessages : animatedMessages).toLocaleString();
-
+  const animatedCost = useCountUp(targetCost);
   // Hero cost is split so cents can ride smaller. Above $9,999 we round to
   // whole dollars: it keeps the 44px numeral inside a 1280px 4-up card.
-  const displayCost = reduceMotion ? totalCost : animatedCost;
+  const displayCost = reduceMotion ? targetCost : animatedCost;
   // Sub-cent spend must not collapse to "$0.00" while the client menu says Free.
   const costLabel =
     displayCost > 0 && displayCost < 0.01
@@ -323,101 +259,316 @@ export default function KpiCards({
     ? costLabel
     : showCostCents
       ? costWholeLabel
-      : `$${Math.round(displayCost).toLocaleString(undefined, { maximumFractionDigits: 0 })}`;
+      : `$${fmtInt(Math.round(displayCost))}`;
   const costFraction = showCostCents ? costCents : "";
-
-  const peakShare = totalCost > 0 && peak ? (peak?.cost ?? 0) / totalCost : 0;
-  const peakDay = totalCost > 0 && peak ? fmtDayLabel(peak.date) : "—";
-
-  // Top client by session count — separate, labelled context for the
-  // active-days card so the orange strip below can never read as a share bar.
-  const perClient = new Map<string, number>();
-  for (const s of sessions) perClient.set(s.client, (perClient.get(s.client) ?? 0) + 1);
-  const topClientEntry = [...perClient.entries()].sort(
-    (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
-  )[0];
-  const topClientVisual = topClientEntry ? getClientVisual(topClientEntry[0]) : null;
-  const topClient =
-    topClientEntry && topClientVisual
-      ? {
-          label: topClientVisual.label || "Unknown",
-          hex: topClientVisual.hex,
-          sessions: topClientEntry[1],
-        }
-      : null;
-
-  // `daily` is sparse (one row per recorded day). Build a real calendar grid
-  // from the selected range so gaps are empty days, not compressed rows.
-  const tokensByDay = new Map<number, number>();
-  let earliestDay: number | null = null;
-  for (const d of sortedDaily) {
-    const day = dayIndexOf(d?.date);
-    if (day === null) continue;
-    const tokens =
-      typeof d?.tokens === "number" && Number.isFinite(d.tokens) ? Math.max(0, d.tokens) : 0;
-    tokensByDay.set(day, (tokensByDay.get(day) ?? 0) + tokens);
-    earliestDay = earliestDay === null ? day : Math.min(earliestDay, day);
-  }
-
-  // The selected range is authoritative for the denominator and the strip;
-  // data-derived dates are only the all-time fallback. Future days are not
-  // "inactive" yet, so the window never runs past today.
-  const today = todayDayIndex();
-  const sinceDay = dayIndexOf(rangeSince ?? "");
-  const untilDay = dayIndexOf(rangeUntil ?? "");
-  const rangeEnd = untilDay !== null ? Math.min(untilDay, today) : today;
-  const rangeStartRaw = sinceDay !== null ? sinceDay : earliestDay;
-  const rangeStart = rangeStartRaw !== null ? Math.min(rangeStartRaw, rangeEnd) : null;
-  const rangeDays = rangeStart !== null ? Math.max(1, rangeEnd - rangeStart + 1) : 0;
-  const totalDays = Math.max(rangeDays, activeDays);
-
-  // Last 30 calendar days of that range (fewer when the range is shorter).
-  const windowStart = Math.min(
-    rangeEnd,
-    sinceDay !== null ? Math.max(sinceDay, rangeEnd - 29) : rangeEnd - 29,
+  return (
+    <HeroFigure
+      num={costWhole}
+      fraction={costFraction}
+      unit="USD"
+      badge={
+        freeSpend ? (
+          <span className="ml-1 text-[13px] font-semibold text-[#006b27]">
+            Free
+          </span>
+        ) : isFetching ? (
+          <span
+            role="status"
+            aria-label="Syncing latest data"
+            title="Syncing"
+            className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#0070eb] motion-reduce:animate-none"
+          />
+        ) : null
+      }
+    />
   );
-  const windowDays = rangeEnd - windowStart + 1;
-  const activityDays: Array<{ date: string; tokens: number }> = [];
-  for (let i = 0; i < windowDays; i++) {
-    const day = windowStart + i;
-    const date = isoDay(day);
-    activityDays.push({ date, tokens: tokensByDay.get(day) ?? 0 });
-  }
-  const windowActive = activityDays.reduce(
-    (count, day) => (day.tokens > 0 ? count + 1 : count),
-    0,
+});
+
+const AnimatedTokens = memo(function AnimatedTokens({
+  targetTokens,
+}: {
+  targetTokens: number;
+}) {
+  const reduceMotion = useReducedMotion() ?? false;
+  const animatedTokens = useCountUp(targetTokens);
+  const tok = splitTokens(reduceMotion ? targetTokens : animatedTokens);
+  const unitWord = UNIT_WORD[tok.unit] ?? "Tokens";
+  return <HeroFigure num={tok.num} unit={unitWord} />;
+});
+
+const AnimatedSessions = memo(function AnimatedSessions({
+  targetSessions,
+}: {
+  targetSessions: number;
+}) {
+  const reduceMotion = useReducedMotion() ?? false;
+  const animatedSessions = useCountUp(targetSessions);
+  const sessionLabel = fmtInt(Math.round(reduceMotion ? targetSessions : animatedSessions));
+  return <HeroFigure num={sessionLabel} unit="Sessions" />;
+});
+
+const AnimatedMessages = memo(function AnimatedMessages({
+  targetMessages,
+  reduceMotion,
+}: {
+  targetMessages: number;
+  reduceMotion: boolean;
+}) {
+  const animatedMessages = useCountUp(targetMessages);
+  const msgLabel = fmtInt(Math.round(reduceMotion ? targetMessages : animatedMessages));
+  return <>{msgLabel} messages</>;
+});
+
+const AnimatedActiveDays = memo(function AnimatedActiveDays({
+  targetActiveDays,
+  totalDays,
+  uptime,
+  reduceMotion,
+}: {
+  targetActiveDays: number;
+  totalDays: number;
+  uptime: number;
+  reduceMotion: boolean;
+}) {
+  const animatedActiveDays = useCountUp(targetActiveDays);
+  const activeLabel = Math.round(reduceMotion ? targetActiveDays : animatedActiveDays);
+  return (
+    <HeroFigure
+      num={`${activeLabel}${totalDays ? ` / ${totalDays}` : ""}`}
+      unit="Days Active"
+      badge={
+        <span
+          className="tnum ml-1 whitespace-nowrap text-[12px] font-semibold text-ink-2"
+          title="Active days / calendar days in the selected range"
+        >
+          {totalDays > 0 ? `${fmtPct(uptime)} uptime` : "no data"}
+        </span>
+      }
+    />
   );
-  const windowLabel = windowDays === 1 ? "Last 1 day" : `Last ${windowDays} days`;
-  const uptime = totalDays > 0 ? activeDays / totalDays : 0;
+});
+
+export default function KpiCards({
+  snap,
+  isFetching,
+}: {
+  snap?: UsageSnapshotDTO;
+  isFetching?: boolean;
+}) {
+  const reduceMotion = useReducedMotion() ?? false;
+  // The selected range lives in the app store; reading it keeps the strip and
+  // denominator tied to the filter without changing this component's props.
+  const rangeSince = useStore((s) => s.since);
+  const rangeUntil = useStore((s) => s.until);
+
+  // One aggregation pass per snapshot/range. Leaf count-up components own
+  // their own rAF state, so animation ticks never re-render this strip.
+  const derived = useMemo(() => {
+    // Defensive array defaults: a partial backend payload must render zeros,
+    // never throw (thrown render errors blank the whole app).
+    const daily: DailyDTO[] = Array.isArray(snap?.daily) ? snap.daily : [];
+    const models = Array.isArray(snap?.models) ? snap.models : [];
+    const sessions = Array.isArray(snap?.sessions) ? snap.sessions : [];
+    const projects = Array.isArray(snap?.projects) ? snap.projects : [];
+    const totalCost = toFiniteTotal(snap?.total_cost);
+    const totalTokens = toFiniteTotal(snap?.total_tokens);
+    const totalMessages = toFiniteTotal(snap?.total_messages);
+    const sortedDaily = [...daily].sort((a, b) => {
+      const ad = a?.date ?? "";
+      const bd = b?.date ?? "";
+      return ad < bd ? -1 : ad > bd ? 1 : 0;
+    });
+    // Unified active-day predicate shared with the Heatmap and share cards.
+    const activeDays = sortedDaily.filter((d) => isActiveDay(d)).length;
+    const avgPerDay = activeDays > 0 ? totalCost / activeDays : 0;
+    const peak = sortedDaily.reduce<DailyDTO | null>(
+      (best, d) => (!best || (d?.cost ?? 0) > (best?.cost ?? 0) ? d : best),
+      null,
+    );
+
+    const cacheRead = models.reduce((a, m) => a + (m?.cache_read ?? 0), 0);
+    const cacheWrite = models.reduce((a, m) => a + (m?.cache_write ?? 0), 0);
+    const plainInput = models.reduce((a, m) => a + (m?.input ?? 0), 0);
+    const cacheDenom = cacheRead + plainInput;
+    const cacheHit = cacheDenom > 0 ? cacheRead / cacheDenom : 0;
+
+    // Five additive buckets: plain input, output, cache read, cache write,
+    // reasoning. Cache is listed separately so nothing is double-counted.
+    const totalIn = plainInput;
+    const totalOut = models.reduce((a, m) => a + (m?.output ?? 0), 0);
+    const totalReasoning = models.reduce((a, m) => a + (m?.reasoning ?? 0), 0);
+
+    const realProjectsCount = projects.filter(
+      (p) =>
+        !!p?.workspace_key &&
+        p.workspace_key !== "(unknown)" &&
+        p.workspace_label !== "(unknown)" &&
+        ((p?.sessions ?? 0) > 0 || (p?.tokens ?? 0) > 0),
+    ).length;
+    // Session averages use the session population, not global totals: the
+    // backend totals include recovery-floor rows that intentionally have no
+    // session entry, so total/session would be inflated.
+    const sessionTokens = sessions.reduce((a, s) => a + (s?.tokens ?? 0), 0);
+    const sessionCost = sessions.reduce((a, s) => a + (s?.cost ?? 0), 0);
+    const avgTokensPerSession = sessions.length > 0 ? sessionTokens / sessions.length : 0;
+    const avgCostPerSession = sessions.length > 0 ? sessionCost / sessions.length : 0;
+    const freeSpend = totalCost <= 0 && totalTokens > 0;
+
+    const peakShare = totalCost > 0 && peak ? (peak?.cost ?? 0) / totalCost : 0;
+    const peakDay = totalCost > 0 && peak ? fmtDayLabel(peak.date) : "—";
+
+    // Top client by session count — separate, labelled context for the
+    // active-days card so the orange strip below can never read as a share bar.
+    const perClient = new Map<string, number>();
+    for (const s of sessions) {
+      if (!s) continue;
+      perClient.set(s.client, (perClient.get(s.client) ?? 0) + 1);
+    }
+    const topClientEntry = [...perClient.entries()].sort(
+      (a, b) => b[1] - a[1] || a[0].localeCompare(b[0]),
+    )[0];
+    const topClientVisual = topClientEntry ? getClientVisual(topClientEntry[0]) : null;
+    const topClient =
+      topClientEntry && topClientVisual
+        ? {
+            label: topClientVisual.label || "Unknown",
+            hex: topClientVisual.hex,
+            sessions: topClientEntry[1],
+          }
+        : null;
+
+    // `daily` is sparse (one row per recorded day). Build a real calendar grid
+    // from the selected range so gaps are empty days, not compressed rows.
+    const tokensByDay = new Map<number, number>();
+    const costByDay = new Map<number, number>();
+    const activeByDay = new Set<number>();
+    let earliestDay: number | null = null;
+    for (const d of sortedDaily) {
+      const day = dayIndexOf(d?.date);
+      if (day === null) continue;
+      const tokens =
+        typeof d?.tokens === "number" && Number.isFinite(d.tokens) ? Math.max(0, d.tokens) : 0;
+      const cost =
+        typeof d?.cost === "number" && Number.isFinite(d.cost) ? Math.max(0, d.cost) : 0;
+      tokensByDay.set(day, (tokensByDay.get(day) ?? 0) + tokens);
+      costByDay.set(day, (costByDay.get(day) ?? 0) + cost);
+      if (isActiveDay(d)) activeByDay.add(day);
+      earliestDay = earliestDay === null ? day : Math.min(earliestDay, day);
+    }
+
+    // The selected range is authoritative for the denominator and the strip;
+    // data-derived dates are only the all-time fallback. Future days are not
+    // "inactive" yet, so the window never runs past today.
+    const today = todayDayIndex();
+    const sinceDay = dayIndexOf(rangeSince ?? "");
+    const untilDay = dayIndexOf(rangeUntil ?? "");
+    const rangeEnd = untilDay !== null ? Math.min(untilDay, today) : today;
+    const rangeStartRaw = sinceDay !== null ? sinceDay : earliestDay;
+    const rangeStart = rangeStartRaw !== null ? Math.min(rangeStartRaw, rangeEnd) : null;
+    const rangeDays = rangeStart !== null ? Math.max(1, rangeEnd - rangeStart + 1) : 0;
+    const totalDays = Math.max(rangeDays, activeDays);
+
+    // Last 30 calendar days of that range (fewer when the range is shorter).
+    const windowStart = Math.min(
+      rangeEnd,
+      sinceDay !== null ? Math.max(sinceDay, rangeEnd - 29) : rangeEnd - 29,
+    );
+    const windowDays = rangeEnd - windowStart + 1;
+    const activityDays: Array<{ date: string; tokens: number; cost: number; active: boolean }> = [];
+    for (let i = 0; i < windowDays; i++) {
+      const day = windowStart + i;
+      const date = isoDay(day);
+      const tokens = tokensByDay.get(day) ?? 0;
+      const cost = costByDay.get(day) ?? 0;
+      activityDays.push({
+        date,
+        tokens,
+        cost,
+        active: activeByDay.has(day) || isActiveDay({ tokens, cost }),
+      });
+    }
+    const windowActive = activityDays.reduce(
+      (count, day) => (day.active ? count + 1 : count),
+      0,
+    );
+    const windowLabel = windowDays === 1 ? "Last 1 day" : `Last ${windowDays} days`;
+    const uptime = totalDays > 0 ? activeDays / totalDays : 0;
+
+    return {
+      totalCost,
+      totalTokens,
+      totalMessages,
+      sessionsCount: sessions.length,
+      activeDays,
+      avgPerDay,
+      peak,
+      cacheRead,
+      cacheWrite,
+      cacheHit,
+      totalIn,
+      totalOut,
+      totalReasoning,
+      realProjectsCount,
+      avgTokensPerSession,
+      avgCostPerSession,
+      freeSpend,
+      peakShare,
+      peakDay,
+      topClient,
+      activityDays,
+      windowActive,
+      windowDays,
+      windowLabel,
+      totalDays,
+      uptime,
+    };
+  }, [snap, rangeSince, rangeUntil]);
+
+  if (!snap) return <Skeleton />;
+
+  const {
+    totalCost,
+    totalTokens,
+    totalMessages,
+    sessionsCount,
+    activeDays,
+    avgPerDay,
+    peak,
+    cacheRead,
+    cacheWrite,
+    cacheHit,
+    totalIn,
+    totalOut,
+    totalReasoning,
+    realProjectsCount,
+    avgTokensPerSession,
+    avgCostPerSession,
+    freeSpend,
+    peakShare,
+    peakDay,
+    topClient,
+    activityDays,
+    windowActive,
+    windowDays,
+    windowLabel,
+    totalDays,
+    uptime,
+  } = derived;
 
   return (
     <section aria-label="Totals">
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 2xl:grid-cols-4">
         {/* Tile 1 — Hero spend */}
-        <Card
+        <MemoCard
           index={0}
           reduceMotion={reduceMotion}
           label="Total spend"
           icon={<CurrencyDollar size={16} weight="bold" />}
           figure={
-            <HeroFigure
-              num={costWhole}
-              fraction={costFraction}
-              unit="USD"
-              badge={
-                freeSpend ? (
-                  <span className="ml-1 text-[13px] font-semibold text-[#006b27]">
-                    Free
-                  </span>
-                ) : isFetching ? (
-                  <span
-                    role="status"
-                    aria-label="Syncing latest data"
-                    title="Syncing"
-                    className="ml-1 inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-[#0070eb] motion-reduce:animate-none"
-                  />
-                ) : null
-              }
+            <AnimatedCost
+              targetCost={totalCost}
+              freeSpend={freeSpend}
+              isFetching={isFetching}
             />
           }
         >
@@ -453,20 +604,15 @@ export default function KpiCards({
             </span>
             <span className="font-semibold text-ink">{peakShare > 0 ? `${fmtPct(peakShare)} of spend` : "—"}</span>
           </div>
-        </Card>
+        </MemoCard>
 
         {/* Tile 2 — Total tokens */}
-        <Card
+        <MemoCard
           index={1}
           reduceMotion={reduceMotion}
           label="Total tokens"
           icon={<Database size={16} weight="bold" />}
-          figure={
-            <HeroFigure
-              num={tok.num}
-              unit={unitWord}
-            />
-          }
+          figure={<AnimatedTokens targetTokens={totalTokens} />}
         >
           <div className="tnum flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px]">
             <span
@@ -491,17 +637,19 @@ export default function KpiCards({
           </div>
           <div className="tnum flex items-center justify-between text-[11px]">
             <span className="text-ink-2">Reasoning {fmtTokens(totalReasoning)}</span>
-            <span className="font-semibold text-ink">{msgLabel} messages</span>
+            <span className="font-semibold text-ink">
+              <AnimatedMessages targetMessages={totalMessages} reduceMotion={reduceMotion} />
+            </span>
           </div>
-        </Card>
+        </MemoCard>
 
         {/* Tile 3 — Sessions */}
-        <Card
+        <MemoCard
           index={2}
           reduceMotion={reduceMotion}
           label="Agent sessions"
           icon={<TerminalWindow size={16} weight="bold" />}
-          figure={<HeroFigure num={sessionLabel} unit="Sessions" />}
+          figure={<AnimatedSessions targetSessions={sessionsCount} />}
         >
           <div className="tnum flex items-center justify-between text-[11px]">
             <span className="text-ink-2">Avg / session</span>
@@ -519,26 +667,20 @@ export default function KpiCards({
             <span className="text-ink-2">Active workspaces</span>
             <span className="font-semibold text-ink">{realProjectsCount}</span>
           </div>
-        </Card>
+        </MemoCard>
 
         {/* Tile 4 — Active days */}
-        <Card
+        <MemoCard
           index={3}
           reduceMotion={reduceMotion}
           label="Active coding days"
           icon={<Flame size={16} weight="bold" />}
           figure={
-            <HeroFigure
-              num={`${activeLabel}${totalDays ? ` / ${totalDays}` : ""}`}
-              unit="Days Active"
-              badge={
-                <span
-                  className="tnum ml-1 whitespace-nowrap text-[12px] font-semibold text-ink-2"
-                  title="Active days / calendar days in the selected range"
-                >
-                  {totalDays > 0 ? `${fmtPct(uptime)} uptime` : "no data"}
-                </span>
-              }
+            <AnimatedActiveDays
+              targetActiveDays={activeDays}
+              totalDays={totalDays}
+              uptime={uptime}
+              reduceMotion={reduceMotion}
             />
           }
         >
@@ -600,13 +742,17 @@ export default function KpiCards({
                 <span
                   key={day.date}
                   title={`${fmtDayLabel(day.date)} · ${
-                    day.tokens > 0 ? `${fmtTokens(day.tokens)} tokens` : "no activity"
+                    day.active
+                      ? day.tokens > 0
+                        ? `${fmtTokens(day.tokens)} tokens`
+                        : `${fmtSpend(day.cost)} spend`
+                      : "no activity"
                   }`}
                   className={cn(
                     "block min-w-0 rounded-[2px]",
-                    day.tokens > 0 ? "bg-orange-600" : "bg-[#E4E1E8]",
+                    day.active ? "bg-orange-600" : "bg-[#E4E1E8]",
                   )}
-                  style={{ height: day.tokens > 0 ? "100%" : "30%" }}
+                  style={{ height: day.active ? "100%" : "30%" }}
                 />
               ))}
             </div>
@@ -617,7 +763,7 @@ export default function KpiCards({
               </span>
             </div>
           </div>
-        </Card>
+        </MemoCard>
       </div>
     </section>
   );

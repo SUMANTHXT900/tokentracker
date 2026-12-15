@@ -46,7 +46,23 @@ function toUpdateError(e: unknown): string {
   return `${msg} — nothing was installed. Retry, or reinstall from the latest release.`;
 }
 
-export function useUpdater() {
+/** Release an Update plugin handle without letting close() errors escape. */
+function closeUpdateHandle(update: Awaited<ReturnType<typeof check>> | null | undefined): void {
+  if (!update) return;
+  try {
+    const pending = update.close();
+    if (pending && typeof pending.catch === "function") pending.catch(() => {});
+  } catch {
+    /* release-only */
+  }
+}
+
+/**
+ * @param ready Gate for the deferred boot update check. The shell passes
+ *   `true` once the initial snapshot has settled (data or error) so the
+ *   update check never competes with the boot scan.
+ */
+export function useUpdater(ready = true) {
   const [available, setAvailable] = useState<null | {
     version: string;
     body: string | undefined;
@@ -74,6 +90,28 @@ export function useUpdater() {
   const downloadRunRef = useRef(0);
   /** Re-entry guard for manual update checks. */
   const checkingRef = useRef(false);
+  /** Run generation shared by boot + manual checks: only the newest may commit. */
+  const checkRunRef = useRef(0);
+  /** True once a user-triggered check/download has run; suppresses the boot check. */
+  const manualCheckRanRef = useRef(false);
+  /** True once the one-shot boot check settled; prevents re-runs on ready toggles. */
+  const bootCheckFinishedRef = useRef(false);
+  /** Timer against a never-settling boot check; cleared on unmount. */
+  const bootTimeoutRef = useRef(0);
+  /** Manual check timeout timer; cleared on settle/unmount. */
+  const manualCheckTimerRef = useRef(0);
+
+  useEffect(() => {
+    // Unmount: clear pending check timers and invalidate in-flight check runs so
+    // late settlements only release handles (in finally) and never set state.
+    return () => {
+      if (bootTimeoutRef.current) window.clearTimeout(bootTimeoutRef.current);
+      bootTimeoutRef.current = 0;
+      if (manualCheckTimerRef.current) window.clearTimeout(manualCheckTimerRef.current);
+      manualCheckTimerRef.current = 0;
+      checkRunRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -93,95 +131,195 @@ export function useUpdater() {
     (update: Awaited<ReturnType<typeof check>>) => {
       const at = new Date().toISOString();
       setLastCheckedAt(at);
-      if (update?.available) {
-        setAvailable({ version: update.version, body: update.body });
+      setCheckError(null);
+      if (update) {
+        const version = update.version;
+        const body = update.body;
+        const availableNow = update.available !== false;
         // Metadata-only handle: the real download re-checks on click, so
-        // release this backend resource instead of leaking it.
-        update.close().catch(() => {
-          /* release-only */
-        });
-        if (!activeDownloadRef.current) {
-          setDownload({ kind: "idle" });
+        // release this backend resource immediately instead of leaking it.
+        closeUpdateHandle(update);
+        if (availableNow) {
+          setAvailable({ version, body });
+          if (!activeDownloadRef.current) {
+            setDownload({ kind: "idle" });
+          }
+          // A fresh offer un-snoozes the announcer.
+          setSnoozed(false);
+          // Re-offered version we already installed this session = the binary
+          // is simply still old until restart — pending, not a fresh offer.
+          // (Feed has no update at all → definitely not pending.)
+          setRestartPending(installedVersionRef.current != null && version === installedVersionRef.current);
+          setCheckState({ kind: "idle" });
+          return;
         }
-        // A fresh offer un-snoozes the announcer.
-        setSnoozed(false);
-        // Re-offered version we already installed this session = the binary
-        // is simply still old until restart — pending, not a fresh offer.
-        // (Feed has no update at all → definitely not pending.)
-        setRestartPending(
-          installedVersionRef.current != null && update.version === installedVersionRef.current,
-        );
-        setCheckState({ kind: "idle" });
-      } else {
-        setAvailable(null);
-        setRestartPending(false);
-        setCheckState({ kind: "uptodate", at });
       }
+      setAvailable(null);
+      setRestartPending(false);
+      setCheckState({ kind: "uptodate", at });
     },
     [],
   );
 
   useEffect(() => {
+    if (!ready) return;
     let cancelled = false;
     let timer = 0;
-    (async () => {
-      // Defer off the critical path: boot snapshot IPC wins over update check.
-      // requestIdleCallback when available, else 6s timeout.
-      await new Promise<void>((resolve) => {
-        const idle = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number }).requestIdleCallback;
-        if (typeof idle === "function") {
-          idle(() => resolve(), { timeout: 6000 });
-        } else {
-          timer = window.setTimeout(() => resolve(), 6000);
-        }
-      });
-      if (cancelled) return;
-      try {
-        const withTimeout = await Promise.race([
-          check(),
-          new Promise<null>((_, reject) =>
-            window.setTimeout(() => reject(new Error("update check timed out")), 20_000),
-          ),
-        ]);
-        if (cancelled || !withTimeout) return;
-        applyResult(withTimeout);
-      } catch {
-        // offline or no updater configured — stay silent
-      } finally {
-        if (!cancelled) setChecked(true);
+    let idleId: number | null = null;
+    const w = window as unknown as {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    const stopBootTimer = () => {
+      if (bootTimeoutRef.current) {
+        window.clearTimeout(bootTimeoutRef.current);
+        bootTimeoutRef.current = 0;
       }
-    })();
+    };
+
+    const runBootCheck = async () => {
+      if (cancelled) return;
+      if (bootCheckFinishedRef.current) {
+        setChecked(true);
+        return;
+      }
+      // Browser dev has no updater plugin; skip quietly instead of recording failures.
+      if (!("__TAURI_INTERNALS__" in window)) {
+        bootCheckFinishedRef.current = true;
+        setChecked(true);
+        return;
+      }
+      // A manual check already started/finished — never race it with boot state.
+      if (manualCheckRanRef.current) {
+        bootCheckFinishedRef.current = true;
+        setChecked(true);
+        return;
+      }
+      const run = ++checkRunRef.current;
+      const isCurrent = () => !cancelled && checkRunRef.current === run;
+      let update: Awaited<ReturnType<typeof check>> | null = null;
+      let timedOut = false;
+      let finished = false;
+      try {
+        const checkPromise = check();
+        // If the timeout/stale path wins, release a handle that resolves later.
+        const tracked = checkPromise.then((u) => {
+          if (finished && u) closeUpdateHandle(u);
+          return u;
+        });
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          stopBootTimer();
+          bootTimeoutRef.current = window.setTimeout(() => {
+            timedOut = true;
+            reject(new Error("update check timed out"));
+          }, 20_000);
+        });
+        update = await Promise.race([tracked, timeoutPromise]);
+        if (timedOut || !isCurrent()) return;
+        // Records "up to date" for null results too; closes the handle.
+        applyResult(update);
+        update = null;
+      } catch (e) {
+        if (!isCurrent()) return;
+        const at = new Date().toISOString();
+        setLastCheckedAt(at);
+        setCheckState({ kind: "failed", at });
+        setCheckError(toUpdateError(e));
+      } finally {
+        finished = true;
+        stopBootTimer();
+        if (update) {
+          try {
+            await update.close();
+          } catch {
+            /* release-only */
+          }
+          update = null;
+        }
+        if (!cancelled) {
+          bootCheckFinishedRef.current = true;
+          setChecked(true);
+        }
+      }
+    };
+
+    // Defer off the critical path: boot snapshot IPC wins over update check.
+    // requestIdleCallback when available, else 6s timeout.
+    if (typeof w.requestIdleCallback === "function") {
+      idleId = w.requestIdleCallback(
+        () => {
+          idleId = null;
+          void runBootCheck();
+        },
+        { timeout: 6000 },
+      );
+    } else {
+      timer = window.setTimeout(() => {
+        timer = 0;
+        void runBootCheck();
+      }, 6000);
+    }
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      stopBootTimer();
+      if (idleId !== null && typeof w.cancelIdleCallback === "function") {
+        w.cancelIdleCallback(idleId);
+      }
     };
-  }, [applyResult]);
+  }, [ready, applyResult]);
 
   const checkNow = useCallback(async () => {
     if (checkingRef.current) return;
     checkingRef.current = true;
+    manualCheckRanRef.current = true;
+    const run = ++checkRunRef.current;
+    const isCurrent = () => checkRunRef.current === run;
     setCheckState({ kind: "checking" });
     setCheckError(null);
+    let update: Awaited<ReturnType<typeof check>> | null = null;
     // Manual checks still time out instead of hanging the Settings UI.
+    if (manualCheckTimerRef.current) window.clearTimeout(manualCheckTimerRef.current);
     const timer = window.setTimeout(() => {
-      if (checkingRef.current) {
-        checkingRef.current = false;
-        setCheckState({ kind: "failed", at: new Date().toISOString() });
-        setCheckError("The update check timed out. Check your connection, then Retry.");
-        setChecked(true);
-      }
+      manualCheckTimerRef.current = 0;
+      if (!isCurrent()) return;
+      // Invalidate this run so a late result cannot overwrite newer state or
+      // clear a newer check's guard.
+      checkRunRef.current += 1;
+      checkingRef.current = false;
+      const at = new Date().toISOString();
+      setLastCheckedAt(at);
+      setCheckState({ kind: "failed", at });
+      setCheckError("The update check timed out. Check your connection, then Retry.");
+      setChecked(true);
     }, 20_000);
+    manualCheckTimerRef.current = timer;
     try {
-      const update = await check();
-      window.clearTimeout(timer);
+      update = await check();
+      if (!isCurrent()) return; // timed out or superseded — handle closed below
       applyResult(update);
+      update = null; // applyResult already closed it
     } catch (e) {
-      window.clearTimeout(timer);
-      setCheckState({ kind: "failed", at: new Date().toISOString() });
+      if (!isCurrent()) return;
+      const at = new Date().toISOString();
+      setLastCheckedAt(at);
+      setCheckState({ kind: "failed", at });
       setCheckError(toUpdateError(e));
     } finally {
-      checkingRef.current = false;
-      setChecked(true);
+      window.clearTimeout(timer);
+      if (manualCheckTimerRef.current === timer) manualCheckTimerRef.current = 0;
+      if (update) {
+        try {
+          await update.close();
+        } catch {
+          /* release-only */
+        }
+      }
+      // Only the run that still owns the guard may clear it.
+      if (isCurrent()) {
+        checkingRef.current = false;
+        setChecked(true);
+      }
     }
   }, [applyResult]);
 
@@ -190,6 +328,7 @@ export function useUpdater() {
     // backend update resource and the loser never settles (stuck toast).
     if (activeDownloadRef.current) return;
     activeDownloadRef.current = true;
+    manualCheckRanRef.current = true;
     const run = ++downloadRunRef.current;
     const isCurrent = () => downloadRunRef.current === run;
     setDownload({ kind: "working", bytes: 0, total: null, phase: "downloading" });
@@ -197,6 +336,7 @@ export function useUpdater() {
 
     let update: Awaited<ReturnType<typeof check>> | null = null;
     let lastActivityAt = Date.now();
+    let lastProgressEmit = 0;
     let stallTimer: number | null = null;
     let overallTimer: number | null = null;
     const clearTimers = () => {
@@ -205,20 +345,25 @@ export function useUpdater() {
       stallTimer = null;
       overallTimer = null;
     };
+    const releaseUpdate = async () => {
+      const current = update;
+      update = null;
+      if (current) {
+        try {
+          await current.close();
+        } catch {
+          /* release-only */
+        }
+      }
+    };
     const fail = async (message: string) => {
       // Invalidate this run so a late-settling download promise cannot
       // clobber the surfaced error with a stale transition.
       downloadRunRef.current += 1;
       clearTimers();
-      if (update) {
-        try {
-          await update.close();
-        } catch {
-          /* release-only */
-        }
-        update = null;
-      }
       activeDownloadRef.current = false;
+      // Release eagerly: a stalled downloadAndInstall promise may never settle.
+      await releaseUpdate();
       setDownload({ kind: "failed", message });
     };
 
@@ -240,19 +385,26 @@ export function useUpdater() {
       if (!update?.available) {
         clearTimers();
         activeDownloadRef.current = false;
+        const at = new Date().toISOString();
         setAvailable(null);
+        setRestartPending(false);
         setDownload({ kind: "idle" });
-        setCheckState({ kind: "uptodate", at: new Date().toISOString() });
+        setLastCheckedAt(at);
+        setCheckError(null);
+        setCheckState({ kind: "uptodate", at });
+        setChecked(true);
         return;
       }
       let downloaded = 0;
       lastActivityAt = Date.now();
+      lastProgressEmit = lastActivityAt;
       const targetVersion = update.version;
       await update.downloadAndInstall((ev) => {
         if (!isCurrent()) return;
         lastActivityAt = Date.now();
         if (ev.event === "Started") {
           downloaded = 0;
+          lastProgressEmit = Date.now();
           setDownload({
             kind: "working",
             bytes: 0,
@@ -261,9 +413,15 @@ export function useUpdater() {
           });
         } else if (ev.event === "Progress") {
           downloaded += ev.data.chunkLength;
-          setDownload((prev) =>
-            prev.kind === "working" ? { ...prev, bytes: downloaded, phase: "downloading" } : prev,
-          );
+          // Throttle progress state updates: each setState re-renders the App
+          // root, and chunk events can arrive many times per second.
+          const now = Date.now();
+          if (now - lastProgressEmit >= 150) {
+            lastProgressEmit = now;
+            setDownload((prev) =>
+              prev.kind === "working" ? { ...prev, bytes: downloaded, phase: "downloading" } : prev,
+            );
+          }
         } else if (ev.event === "Finished") {
           // Bytes are all here; the awaited promise now finalizes the install.
           setDownload((prev) =>
@@ -278,10 +436,16 @@ export function useUpdater() {
       setInstalledVersion(targetVersion);
       installedVersionRef.current = targetVersion;
       setRestartPending(true);
+      setCheckError(null);
       setDownload({ kind: "ready" });
     } catch (e) {
       if (!isCurrent()) return;
       await fail(toUpdateError(e));
+    } finally {
+      clearTimers();
+      // Releases the handle on success and on stale runs too (fail() already
+      // released it on timeout/stall/error; releaseUpdate is then a no-op).
+      await releaseUpdate();
     }
   }, []);
 

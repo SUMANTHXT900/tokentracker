@@ -9,7 +9,11 @@ const here = dirname(fileURLToPath(import.meta.url));
 const confPath = resolve(here, "../src-tauri/tauri.conf.json");
 
 const repo = process.argv[2];
-if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) {
+const validRepo =
+  typeof repo === "string" &&
+  /^[\w.-]+\/[\w.-]+$/.test(repo) &&
+  !repo.split("/").some((part) => part === "." || part === "..");
+if (!validRepo) {
   console.error("Usage: npm run updater:endpoint -- <owner/repo>");
   process.exit(1);
 }
@@ -21,8 +25,7 @@ conf.plugins.updater ??= { active: true };
 conf.plugins.updater.endpoints = [
   `https://github.com/${repo}/releases/latest/download/latest.json`,
 ];
-conf.plugins.updater.dialog = true;
-conf.plugins.updater.windows ??= {};
-conf.plugins.updater.windows.stableOnly = true;
+// Tauri v2 updater config only recognizes pubkey/endpoints/windows.installMode
+// (the old v1 dialog/stableOnly keys are gone; updates are notify-only in the UI).
 writeFileSync(confPath, JSON.stringify(conf, null, 2) + "\n");
 console.log(`updater endpoint → ${conf.plugins.updater.endpoints[0]}`);

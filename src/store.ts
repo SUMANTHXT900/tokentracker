@@ -44,5 +44,14 @@ export const useStore = create<FilterState>((set) => ({
   setGroupBy: (groupBy) => set({ groupBy }),
   setFocusTripId: (focusTripId) => set({ focusTripId }),
   setHeatmapDay: (heatmapDay) => set({ heatmapDay }),
-  reset: () => set({ clients: [], since: null, until: null, heatmapDay: null }),
+  reset: () =>
+    set({
+      page: "overview",
+      clients: [],
+      since: null,
+      until: null,
+      groupBy: "day",
+      focusTripId: null,
+      heatmapDay: null,
+    }),
 }));

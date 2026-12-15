@@ -1,11 +1,17 @@
 //! Trip auto-stop worker: enforces `after` / `idle` stop modes.
 //!
 //! Pure decision logic lives in `trips::check_auto_stop`. This worker only
-//! schedules checks (every 60s, only when an auto trip is active), marks the
-//! trip stopped, clears `active_trip` if it matches, and emits
-//! `trip://stopped { trip_id, reason }`. Frontend refetches trips.
+//! schedules checks (every 60s, only when an auto trip is active), reads the
+//! shared corpus cache for idle activity, marks the trip stopped atomically
+//! under the trip operation lock, clears `active_trip` if it matches,
+//! persists, and emits `trip://stopped { trip_id, reason }`. Frontend refetches
+//! trips.
 
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
+
+use crate::adapter::UnifiedRowDTO;
+use crate::trips::{self, TripConfig};
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -18,46 +24,58 @@ pub fn start_trip_worker(app: AppHandle) {
             sleep(Duration::from_secs(60)).await;
 
             // Collect auto trips needing a check (clone to avoid holding lock).
-            let candidates: Vec<crate::trips::TripConfig> = app
-                .try_state::<crate::AppState>()
-                .and_then(|s| s.trips.lock().map(|t| t.clone()).ok())
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.ended_at_ms.is_none() && t.stop_mode != "manual")
-                .collect();
+            let candidates: Vec<TripConfig> = match app.try_state::<crate::AppState>() {
+                Some(state) => state
+                    .trips
+                    .lock()
+                    .map(|t| t.clone())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| t.ended_at_ms.is_none() && t.stop_mode != "manual")
+                    .collect(),
+                None => continue,
+            };
 
             if candidates.is_empty() {
                 continue;
             }
 
-            // Single shared scan per tick: derive all idle last-activity maxima
-            // from one snapshot instead of N full priced scans.
-            let pricing = app
-                .try_state::<crate::AppState>()
-                .and_then(|state| state.pricing());
-            let shared_rows: Option<Vec<crate::adapter::UnifiedRowDTO>> =
-                if candidates.iter().any(|t| t.stop_mode == "idle") {
-                    match crate::adapter::parse_to_snapshot_async(
-                        None,
-                        None,
-                        None,
-                        None,
-                        pricing,
-                    )
-                    .await
-                    {
-                        Ok(snap) => Some(snap.rows),
-                        Err(_) => None,
+            // Single shared corpus scan per tick: derive all idle last-activity
+            // maxima from the cached corpus instead of N full priced scans.
+            // A failed scan must NOT look like "zero activity": skip idle
+            // candidates for this tick instead of auto-stopping them.
+            let mut idle_rows: Option<Arc<Vec<UnifiedRowDTO>>> = None;
+            let mut idle_scan_failed = false;
+            if candidates.iter().any(|t| t.stop_mode == "idle") {
+                match app.try_state::<crate::AppState>() {
+                    Some(state) => {
+                        state.ensure_pricing().await;
+                        // Refresh if the corpus is older than ~50s (the worker
+                        // ticks every 60s), covering clients not watched by
+                        // notify while still reusing a just-completed scan.
+                        match state
+                            .ensure_corpus_recent(std::time::Duration::from_secs(50))
+                            .await
+                        {
+                            Ok(corpus) => idle_rows = Some(corpus.rows.clone()),
+                            Err(err) => {
+                                eprintln!("tokentracker: trip worker scan failed: {err}");
+                                idle_scan_failed = true;
+                            }
+                        }
                     }
-                } else {
-                    None
-                };
+                    None => idle_scan_failed = true,
+                }
+            }
 
             for trip in candidates {
+                if trip.stop_mode == "idle" && idle_scan_failed {
+                    continue;
+                }
                 // Single clock read per trip so the check and the close agree.
                 let now = now_ms();
                 let (reason, ended_at) = if trip.stop_mode == "after" {
-                    match crate::trips::check_auto_stop(&trip, now, None) {
+                    match trips::check_auto_stop(&trip, now, None) {
                         Some(reason) => {
                             // Retroactive close at the deadline (matches
                             // `reconcile_on_startup`), not at the 60s tick.
@@ -69,21 +87,22 @@ pub fn start_trip_worker(app: AppHandle) {
                         None => (None, 0),
                     }
                 } else if trip.stop_mode == "idle" {
-                    // Idle needs last activity: filter the shared tick snapshot.
-                    let last = shared_rows.as_ref().and_then(|rows| {
+                    // Idle needs last activity: filter the shared tick corpus.
+                    // Uses the same case-insensitive client scope and effective
+                    // timestamp fallback as trip detail/baseline aggregation.
+                    let last = idle_rows.as_ref().and_then(|rows| {
                         rows.iter()
                             .filter(|r| {
-                                r.timestamp >= trip.started_at_ms
-                                    && trip
-                                        .clients
-                                        .as_ref()
-                                        .map(|c| c.contains(&r.client))
-                                        .unwrap_or(true)
+                                trips::row_in_trip_window(r, trip.started_at_ms, None)
+                                    && trips::client_in_trip_scope(
+                                        &r.client,
+                                        trip.clients.as_deref(),
+                                    )
                             })
-                            .map(|r| r.timestamp)
+                            .map(crate::adapter::effective_timestamp_ms)
                             .max()
                     });
-                    match crate::trips::check_auto_stop(&trip, now, last) {
+                    match trips::check_auto_stop(&trip, now, last) {
                         Some(reason) => {
                             let anchor = last.unwrap_or(trip.started_at_ms);
                             let deadline =
@@ -97,57 +116,55 @@ pub fn start_trip_worker(app: AppHandle) {
                 };
 
                 if let Some(reason) = reason {
-                    // Mark stopped. Each mutex is locked in its own scope and
-                    // released before the next is acquired (trips → active →
-                    // persist's internal trips → active), matching the order
-                    // in `persist_trips`, so no lock inversion is possible.
-                    // Skip trips that raced us (e.g. manual stop won): never
-                    // overwrite an existing end time or emit a duplicate event.
+                    // Atomically re-check + mark stopped + clear active + persist
+                    // under the same trip operation lock used by manual commands.
+                    // Skip trips that already ended (manual stop/delete won):
+                    // never overwrite an existing end time or emit duplicates.
                     let stopped_id = {
                         let state = match app.try_state::<crate::AppState>() {
                             Some(s) => s,
                             None => continue,
                         };
-                        let mut trips = state
-                            .trips
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        match trips.iter_mut().find(|t| t.id == trip.id) {
-                            Some(t) => {
-                                if t.ended_at_ms.is_some() {
-                                    None
-                                } else {
-                                    *t = crate::trips::trip_stop_at(
+                        let op = state.lock_trip_ops();
+                        let stopped = {
+                            let mut trips = state
+                                .trips
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            match trips.iter_mut().find(|t| t.id == trip.id) {
+                                Some(t) if t.ended_at_ms.is_none() => {
+                                    *t = trips::trip_stop_at(
                                         t.clone(),
                                         ended_at,
                                         Some(reason.clone()),
                                     );
                                     Some(t.id.clone())
                                 }
+                                _ => None,
                             }
-                            None => None,
+                        };
+                        let Some(stopped_id) = stopped else {
+                            continue;
+                        };
+                        {
+                            let mut active = state
+                                .active_trip
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            if active.as_ref().map(|a| a.id.as_str())
+                                == Some(stopped_id.as_str())
+                            {
+                                *active = None;
+                            }
                         }
-                    };
-                    let stopped_id = match stopped_id {
-                        Some(id) => id,
-                        None => continue,
-                    };
-                    // Clear active if it matches.
-                    if let Some(state) = app.try_state::<crate::AppState>() {
-                        let mut active = state
-                            .active_trip
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        if active.as_ref().map(|a| a.id.as_str()) == Some(stopped_id.as_str()) {
-                            *active = None;
-                        }
-                    }
-                    // Persist BEFORE emitting: a crash between emit and
-                    // persist previously left disk still "active", resurrecting
-                    // the trip on restart after the UI already showed stopped.
-                    if let Some(state) = app.try_state::<crate::AppState>() {
+                        // Persist BEFORE emitting: a crash between emit and
+                        // persist previously left disk still "active",
+                        // resurrecting the trip on restart.
                         crate::persist_trips(&state);
-                    }
+                        drop(op);
+                        stopped_id
+                    };
+
                     let _ = app.emit(
                         "trip://stopped",
                         serde_json::json!({ "trip_id": stopped_id, "reason": reason }),
